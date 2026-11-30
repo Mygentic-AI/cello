@@ -391,6 +391,15 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
     ],
   },
   {
+    command: "screening-rules",
+    group: "Guards",
+    summary: "The screening rules this agent has, by sender and by tier.",
+    scoped: true,
+    acts: false,
+    description: "The screening rules this agent has: how much of what one sender, or one tier, writes to it gets screened. With no rule, everything is screened in full. A rule for one sender outranks a rule for its tier. Only a person at a terminal can weaken one, with screening.",
+    params: [],
+  },
+  {
     command: "screening-log",
     group: "Screening",
     summary: "See what was flagged or blocked, who was refused, and every change to a guard, tier or limit.",
