@@ -7,6 +7,9 @@ description: >
   and starts a turn when a screened message arrives. Nothing reaches the other side unless the
   agent calls cello_send.
 author: cello-protocol
+provides_hooks:
+  - post_tool_call
+  - post_llm_call
 requires_env:
   - name: CELLO_AGENT_NAME
     description: "The CELLO agent this Hermes instance acts as. Setting it enables the adapter."

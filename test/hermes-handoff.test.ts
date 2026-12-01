@@ -3,7 +3,7 @@
 // gateway hands that chat its reply. The desktop's table of live chats is the one stand-in, a function that records.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,7 +15,29 @@ const plugin = new URL("../hermes/plugin/", import.meta.url).pathname;
 const CHAT = "20261109_165416_46dc25";
 const SESSION = "0123456789abcdef0123456789abcdef";
 
-const launch = (mode: string): string[] => ["-I", "-c", `import sys, runpy; sys.path.insert(0, ${JSON.stringify(checkout)}); sys.argv = [${JSON.stringify(driver)}, ${JSON.stringify(mode)}]; runpy.run_path(${JSON.stringify(driver)}, run_name="__main__")`];
+const launch = (mode: string, ...extra: string[]): string[] => ["-I", "-c", `import sys, runpy; sys.path.insert(0, ${JSON.stringify(checkout)}); sys._hermes_relaunched = True; sys.argv = [${[driver, mode, ...extra].map((a) => JSON.stringify(a)).join(", ")}]; runpy.run_path(${JSON.stringify(driver)}, run_name="__main__")`];
+
+const findInstallStateDir = (): string | undefined => {
+  const installsRoot = join(checkout, "..", "installs");
+  if (!existsSync(installsRoot)) return undefined;
+  const entry = readdirSync(installsRoot).find((name) => existsSync(join(installsRoot, name, "facts.json")));
+  return entry ? join(installsRoot, entry) : undefined;
+};
+
+const envOf = (home: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HERMES_HOME: home,
+    HERMES_INSTALL_STATE_DIR: findInstallStateDir(),
+    ...extra,
+  };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("HERMES_SESSION_") || key === "HERMES_SESSION_ID" || key === "HERMES_SESSION_KEY") {
+      delete env[key];
+    }
+  }
+  return env;
+};
 
 test("a reply reaches the Desktop chat that opened the session, through the backend that holds it", { skip: existsSync(python) ? false : `no Hermes python at ${python}: set HERMES_PYTHON` }, async () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "cello-ho-")));
@@ -23,7 +45,7 @@ test("a reply reaches the Desktop chat that opened the session, through the back
   for (const file of ["plugin.yaml", "__init__.py"]) copyFileSync(join(plugin, file), join(home, "plugins", "cello", file));
   writeFileSync(join(home, "config.yaml"), "plugins:\n  enabled:\n    - cello\n  entries:\n    cello:\n      allow_gateway_injection: true\n");
   writeFileSync(join(home, ".env"), "CELLO_AGENT_NAME=Desk\n");
-  const env = { ...process.env, HERMES_HOME: home, CELLO_AGENT_NAME: "Desk" };
+  const env = envOf(home, { CELLO_AGENT_NAME: "Desk" });
 
   const client = spawn(python, launch("client"), { env, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
@@ -53,4 +75,41 @@ test("a reply reaches the Desktop chat that opened the session, through the back
   } finally {
     client.kill();
   }
+});
+
+test("under a multiplexed v0.23+ gateway, a secondary profile wakes its own local-* Desktop chat without permission_denied", { skip: existsSync(python) ? false : `no Hermes python at ${python}: set HERMES_PYTHON` }, () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "cello-mux-")));
+  const elleHome = join(home, "profiles", "elle");
+  for (const dir of [home, elleHome]) {
+    mkdirSync(join(dir, "plugins", "cello"), { recursive: true });
+    for (const file of ["plugin.yaml", "__init__.py"]) copyFileSync(join(plugin, file), join(dir, "plugins", "cello", file));
+  }
+  const cfg = "plugins:\n  enabled:\n    - cello\n  entries:\n    cello:\n      allow_gateway_injection: true\n";
+  writeFileSync(join(home, "config.yaml"), `gateway:\n  multiplex_profiles: true\n${cfg}`);
+  writeFileSync(join(home, ".env"), "CELLO_AGENT_NAME=Main\n");
+  writeFileSync(join(elleHome, "config.yaml"), cfg);
+  writeFileSync(join(elleHome, ".env"), "CELLO_AGENT_NAME=Elle\n");
+
+  const run = spawnSync(python, launch("multiplex", home), {
+    env: envOf(home),
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const result = JSON.parse(run.stdout.trim().split("\n").at(-1) as string) as {
+    elle_admitted: Array<{ chat_id: string; text: string; session_key: string }>;
+    main_admitted: Array<unknown>;
+    fallback: string[];
+  };
+  const elleChat = `local-${"e".repeat(64)}`;
+  assert.deepEqual(result.elle_admitted, [{
+    chat_id: elleChat,
+    text: "[CELLO] for Elle Desktop",
+    session_key: `agent:elle:local:dm:${elleChat}`,
+  }], "Elle's local-* Desktop chat (even post-compression) receives the wake on Elle's LocalSessionAdapter");
+  assert.deepEqual(result.main_admitted, [], "another profile's local-* chat is never touched");
+  assert.deepEqual(result.fallback, [
+    "[CELLO] wrong profile chat",
+    "[CELLO] closed Desktop chat",
+  ], "cross-profile or closed local-* chats safely fall back to Elle's own CELLO chat");
 });
