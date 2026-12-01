@@ -45,9 +45,9 @@ from gateway.platforms.base import (
     MessageEvent,
     MessageType,
     SendResult,
+    build_session_key,
     merge_pending_message_event,
 )
-from gateway.session import build_session_key
 from gateway.session_context import get_session_env
 
 logger = logging.getLogger(__name__)
@@ -67,6 +67,7 @@ GENERAL_BELLS = {"notice", "operator_message"}
 # each with its own agent, so this is keyed by the agent's name and id.
 _ADAPTERS: Dict[str, "CelloAdapter"] = {}
 _LOGGED_TOOL_NAMES: set = set()
+_PLUGIN_CTX: Any = None
 
 RECONNECT_INITIAL_DELAY = 1.0
 RECONNECT_MAX_DELAY = 30.0
@@ -344,8 +345,11 @@ def _operator_replies(page: Any) -> List[Dict[str, Any]]:
 class CelloAdapter(BasePlatformAdapter):
     """Daemon socket in. Out is the model's own cello_send, so send() here delivers nothing."""
 
-    def __init__(self, config: PlatformConfig):
+    def __init__(self, config: PlatformConfig, ctx: Any = None):
         super().__init__(config, Platform("cello"))
+        self._ctx: Any = ctx if ctx is not None else _PLUGIN_CTX
+        plugin_home = getattr(getattr(self._ctx, "_manager", None), "home_path", None)
+        self._home: Path = Path(plugin_home) if plugin_home else _hermes_home()
         extra = config.extra or {}
         self._agent_name: str = str(extra.get("agent_name") or _get_cello_env("CELLO_AGENT_NAME")).strip()
         self._agent_id: Optional[str] = None
@@ -373,10 +377,10 @@ class CelloAdapter(BasePlatformAdapter):
         self._next_id = 1
         self._closing = False
         self._displaced = False
-        self._bindings_path: Path = _bindings_file(_hermes_home())
+        self._bindings_path: Path = _bindings_file(self._home)
         self._bindings: Dict[str, str] = _read_bindings(self._bindings_path)
-        self._clients_dir: Path = _clients_dir(_hermes_home())
-        self._landing_session_path: Path = _hermes_home() / "cello" / "landing-session.json"
+        self._clients_dir: Path = _clients_dir(self._home)
+        self._landing_session_path: Path = self._home / "cello" / "landing-session.json"
         self._landing_session: Optional[str] = (
             str(extra.get("landing_session") or _get_cello_env("CELLO_LANDING_SESSION") or "").strip() or None
         )
@@ -461,10 +465,25 @@ class CelloAdapter(BasePlatformAdapter):
             return bound
         return self._get_landing_session_id()
 
+    def _find_landing_entry(self, store: Any, landing_sid: str) -> Any:
+        """The session's own chat. A CELLO route can point at it too, after an older bridge moved it, and waking that
+        one would put the notification on CELLO's surface again. A local-* chat that compressed keeps its chat_id on
+        origin while its session_id moves on."""
+        sessions = [e for e in store.list_sessions()
+                    if getattr(e.origin, "platform", None) not in (None, self.platform)]
+        entry = next((e for e in sessions if e.session_id == landing_sid
+                      or (landing_sid.startswith("local-") and getattr(e.origin, "chat_id", None) == landing_sid)), None)
+        if entry is not None:
+            return entry
+        tip = _compression_tip_in(self._home, landing_sid)
+        if tip and tip != landing_sid:
+            return next((e for e in sessions if e.session_id == tip), None)
+        return None
+
     async def _wake_landing(self, landing_sid: str, text: str) -> bool:
-        """Delivers a notification into the landing session on that session's own route, the way Hermes wakes a chat
-        for a finished background task: it joins the chat's queue, runs after any turn in progress, and the chat
-        stays where it is.
+        """Delivers a notification into the landing session on that session's own route, through Hermes's published
+        plugin injection API: it joins the chat's queue, runs after any turn in progress, enforces this plugin's
+        profile boundary under multiplexing, and leaves the chat on its own surface.
 
         Pointing this agent's CELLO route at the session instead, even the full way /resume does, moves the
         conversation off its surface: Hermes rewrote a Desktop chat as a CELLO one, and the Desktop could no longer
@@ -474,22 +493,21 @@ class CelloAdapter(BasePlatformAdapter):
         if store is None:
             return False
         try:
-            from gateway.wake import deliver_wake
-            # The session's own chat. A CELLO route can point at it too, after an older bridge moved it, and
-            # waking that one would put the notification on CELLO's surface again.
-            entry = next((e for e in store.list_sessions() if e.session_id == landing_sid
-                          and getattr(e.origin, "platform", None) not in (None, self.platform)), None)
+            entry = self._find_landing_entry(store, landing_sid)
             if entry is None:
                 if await self._hand_to_client(landing_sid, text):
                     return True
                 logger.warning("[cello] Landing session %s isn't open in this gateway or in any Desktop backend here, so this goes to %s's own CELLO chat", landing_sid, self._agent_name)
                 return False
-            adapter = getattr(runner, "adapters", {}).get(entry.origin.platform)
-            if adapter is None:
-                logger.warning("[cello] No %s adapter is running for landing session %s, so this goes to %s's own CELLO chat",
-                               entry.origin.platform, landing_sid, self._agent_name)
+            inject = getattr(self._ctx, "inject_message", None)
+            if not callable(inject):
+                logger.warning("[cello] This Hermes has no plugin message injection, so landing session %s goes to %s's own CELLO chat",
+                               landing_sid, self._agent_name)
                 return False
-            await deliver_wake(adapter, text=text, session_id=landing_sid, source=entry.origin, notification_category="result")
+            if not inject(text, session_key=entry.session_key):
+                logger.warning("[cello] Hermes did not accept landing session %s (%s), so this goes to %s's own CELLO chat",
+                               landing_sid, entry.session_key, self._agent_name)
+                return False
             logger.info("[cello] Woke landing session %s on %s", landing_sid, entry.session_key)
             return True
         except Exception as exc:
@@ -1435,13 +1453,15 @@ def _accept_handoff(ctx: Any, line: bytes) -> Dict[str, Any]:
     return {"ok": False, "reason": "chat_not_live_here"}
 
 
-def _compression_tip(ctx: Any, session_key: str) -> Optional[str]:
-    home = getattr(getattr(ctx, "_manager", None), "home_path", None) or _hermes_home()
+def _compression_tip_in(home: Path, session_key: str) -> Optional[str]:
+    db_path = Path(home) / "state.db"
+    if not db_path.exists():
+        return None
     try:
         from hermes_state import SessionDB
-        db = SessionDB(Path(home) / "state.db", read_only=True)
+        db = SessionDB(db_path, read_only=True)
     except Exception as exc:
-        logger.warning("[cello] Could not open %s to follow chat %s past a compression: %r", Path(home) / "state.db", session_key, exc)
+        logger.warning("[cello] Could not open %s to follow chat %s past a compression: %r", db_path, session_key, exc)
         return None
     try:
         return db.get_compression_tip(session_key)
@@ -1453,6 +1473,11 @@ def _compression_tip(ctx: Any, session_key: str) -> Optional[str]:
             db.close()
         except Exception:
             pass
+
+
+def _compression_tip(ctx: Any, session_key: str) -> Optional[str]:
+    home = getattr(getattr(ctx, "_manager", None), "home_path", None) or _hermes_home()
+    return _compression_tip_in(Path(home), session_key)
 
 
 def _rekey_bindings(ctx: Any, old: str, new: str) -> None:
@@ -1544,10 +1569,12 @@ def _platform_hint() -> str:
 
 
 def register(ctx) -> None:
+    global _PLUGIN_CTX
+    _PLUGIN_CTX = ctx
     ctx.register_platform(
         name="cello",
         label="CELLO",
-        adapter_factory=lambda cfg: CelloAdapter(cfg),
+        adapter_factory=lambda cfg: CelloAdapter(cfg, ctx),
         check_fn=check_cello_requirements,
         is_connected=_is_connected,
         required_env=["CELLO_AGENT_NAME"],
