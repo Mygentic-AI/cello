@@ -16,13 +16,6 @@ const INVITE_HELLO = "Hello. I've just been set up with your invite.";
 // How long setup waits for the inviter to pick up before saying it's offline: the hello isn't something setup waits on.
 const HELLO_WAIT_SECONDS = 5;
 
-// Official CELLO agents pre-added as regular `known` contacts on the default server (removable anytime with cello contact-remove).
-const DEFAULT_CONTACTS = [
-  { name: "CELLO_Concierge", id: "bdf486d886ab2a0ff81e1be50be0756502b22ff331be8678c96d9fa48516987c" },
-  { name: "CELLO_Support", id: "aa9fc3e169de0afcaf5f933131a041d237687eb44d6e30af7850b3d579b02d56" },
-  { name: "CELLO_Feedback", id: "b767a008ffaab15c3794ce85c612ea1443b079622ec4193722670beaf439f711" },
-] as const;
-
 /** What setup says about an invite code. The inviting agent's name is self-declared, so it's shown as the name it gave itself. */
 export const INVITE_LINES = {
   inContacts: (name: string) => `The agent that calls itself "${name}" is in your contacts, and I've said hello to it.`,
@@ -346,15 +339,6 @@ export async function setup(args: string[], host: SetupHost): Promise<number> {
     say(`Your agent's address, which is what you share:\n${agent.address}`);
     host.rememberAgent(agent.agent_id);
 
-    // On the default CELLO server, pre-add the official helper agents as regular known contacts so new users can reach CELLO_Concierge right away without copy-pasting addresses.
-    if (server === DEFAULT_SERVER_URL && !agent.already_set_up) {
-      for (const official of DEFAULT_CONTACTS) {
-        if (official.id === agent.agent_id) continue;
-        await client.call("contact_add", { agent: agent.agent_id, contact: official.id, moniker: official.name, caller: host.caller }).catch(() => undefined);
-      }
-      await client.call("stop_using_agent", { agent: agent.agent_id, caller: host.caller }).catch(() => undefined);
-    }
-
     // An invite code: the inviting agent becomes a known contact before setup ends. A code that isn't good never stops setup.
     const inviteCode = text("invite");
     let invited: { address: string; name: string; contact_id: string } | null = null;
@@ -434,7 +418,7 @@ export async function setup(args: string[], host: SetupHost): Promise<number> {
       say("Or let setup connect the apps on this machine: cello setup --install-mcp");
     }
     if (server === DEFAULT_SERVER_URL) {
-      say("Next: open your AI app and ask it to talk to CELLO_Concierge (already in your contacts) to explore use cases and setups for how you work. CELLO_Support and CELLO_Feedback are in your contacts too.");
+      say("Next: open your AI app and ask it to talk to CELLO_Concierge (already in your contacts) to explore use cases and setups for how you work. CELLO_Support and CELLO_Feedback are in your contacts too. If you don't see them in your contacts, find them anytime with: cello discover-agents --tags cello");
     }
     say(byEmail && !agent.already_set_up ? `✓ ${agent.name} is set up. You can sign in at ${ACCOUNT_SITE} with the same email.` : `✓ ${agent.name} is set up.`);
     if (asJson) process.stdout.write(`${JSON.stringify({ ok: true, server, name: agent.name, agent_id: agent.agent_id, address: agent.address, already_set_up: agent.already_set_up === true, signals_held: agent.signals_held ?? null, concierge: reply, ...(inviteOutcome ? { invite: inviteOutcome } : {}), install_mcp: installed })}\n`);

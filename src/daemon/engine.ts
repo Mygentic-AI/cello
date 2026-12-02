@@ -86,7 +86,7 @@ import { type ConnectedServer, ServerLink, ServerRefused, ServerUnreachable } fr
 import { logEvent } from "./log.ts";
 import { OutboundRateLimiter } from "./rate-limit.ts";
 import { type LanguageGuard, type ModelFact, OutboundScreen, type ScreenJob, type ScreeningLevel, ScreeningQueue } from "./screening.ts";
-import { type Settings, loadSettings } from "./settings.ts";
+import { DEFAULT_SERVER_URL, type Settings, loadSettings } from "./settings.ts";
 import { TIER, tierName } from "./tiers.ts";
 import { type Evaluation, type RuleDirection, evaluate, isNoRule } from "./signal-rules.ts";
 import type { AgentStatusRow, EntryRow, SessionRow, Store } from "./store.ts";
@@ -108,6 +108,13 @@ const STILL_UPLOADING = Symbol("still uploading");
 const MAX_REPLY_BYTES = 8_000_000;
 export const CONFIG_SERVER_URL = "server_url";
 const DEFAULT_AGENT_NAME = "agent";
+// Official CELLO helper agents pre-added as regular `known` contacts for every newly created agent on the default server (removable anytime with cello contact-remove).
+const DEFAULT_CONTACTS = [
+  { name: "CELLO_Concierge", id: "bdf486d886ab2a0ff81e1be50be0756502b22ff331be8678c96d9fa48516987c" },
+  { name: "CELLO_Support", id: "aa9fc3e169de0afcaf5f933131a041d237687eb44d6e30af7850b3d579b02d56" },
+  { name: "CELLO_Feedback", id: "b767a008ffaab15c3794ce85c612ea1443b079622ec4193722670beaf439f711" },
+] as const;
+const NEW_AGENT_NEXT_STEP = "CELLO_Concierge, CELLO_Support, and CELLO_Feedback are in this agent's contacts. Talk to CELLO_Concierge to explore use cases and setups for how you work, CELLO_Support if you hit a snag, or CELLO_Feedback to share ideas. If you don't see them in your contacts, find them anytime with: cello discover-agents --tags cello";
 const CONFIG_SERVER_IDENTITY = "server_identity";
 const CONFIG_SEAL_KEY = "seal_key";
 const CONFIG_SEAL_LOG_HEAD = "seal_log_head";
@@ -2586,12 +2593,19 @@ export class Engine {
     const agent: AgentContext = { signer, hex: toHex(signer.id), name, registered: false, awaitingSignal, online: false, statuses: new Map() };
     this.#agents.set(agent.hex, agent);
     this.governance.writeDefaults(signer.id);
+    if (this.#url === DEFAULT_SERVER_URL) {
+      for (const official of DEFAULT_CONTACTS) {
+        if (official.id === agent.hex) continue;
+        this.governance.contactAdd(signer.id, agent.hex, { contact: official.id, moniker: official.name });
+      }
+    }
     return agent;
   }
 
   #describeNew(agent: AgentContext): Record<string, unknown> {
     const note = agent.online ? {} : { note: `saved, but not online yet: ${agent.problem ?? this.#link.problem ?? "the server didn't take it"}. It registers by itself once the server is reachable.` };
-    return { name: agent.name, agent_id: agent.hex, address: formatAddress(agent.hex, this.#url), registered: agent.registered, online: agent.online, ...note };
+    const next = this.#url === DEFAULT_SERVER_URL ? { next_step: NEW_AGENT_NEXT_STEP } : {};
+    return { name: agent.name, agent_id: agent.hex, address: formatAddress(agent.hex, this.#url), registered: agent.registered, online: agent.online, ...note, ...next };
   }
 
   // The kind of signal this agent registers with, as the wallet chooses it: what setup tells the person, so the two never disagree.
