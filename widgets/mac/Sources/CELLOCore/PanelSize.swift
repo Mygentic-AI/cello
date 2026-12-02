@@ -26,8 +26,8 @@ public enum PanelLayout {
     public static let headerPadding = 12.0
     public static let headerIcon = 24.0
     public static let composerPadding = 8.0
-    // A reply box under choices starts smaller: the choices are the main way to answer. It still grows as he types.
-    public static let replyLinesUnderChoices = 2
+    // A reply box under choices starts at one line and grows as the person types.
+    public static let replyLinesUnderChoices = 1
 
     public static let line12 = 15.0
     public static let line13 = 16.0
@@ -45,7 +45,8 @@ public enum PanelLayout {
 
     // One question card: title, who it's talking to, the question, its choices and the reply box under them.
     public static func questionCard(choices count: Int, questionLines: Int, talkingTo: Bool) -> Double {
-        let reply = line12 + 4 + TextArea.height(contentHeight: 0, lineHeight: line13, inset: 5, minLines: count == 0 ? TextArea.minLines : replyLinesUnderChoices)
+        let box = TextArea.height(contentHeight: 0, lineHeight: line13, inset: 5, minLines: count == 0 ? TextArea.minLines : replyLinesUnderChoices)
+        let reply = count == 0 ? box : line12 + 4 + box
         var parts = [line14, Double(questionLines) * line13, reply]
         if talkingTo { parts.append(line12) }
         if count > 0 { parts.append(choices(count)) }

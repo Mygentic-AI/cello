@@ -10,7 +10,7 @@ public enum ReturnAction: Equatable, Sendable {
 }
 
 public enum TextArea {
-    public static let minLines = 3
+    public static let minLines = 1
     // Past this it scrolls inside, so a long answer never pushes the panel off the screen.
     public static let maxLines = 8
 
@@ -19,7 +19,7 @@ public enum TextArea {
         return shift || option ? .newLine : .send
     }
 
-    // The box's height for what's in it: three lines empty (or minLines), growing a line at a time, eight at most.
+    // The box's height for what's in it: one line empty (or minLines), growing a line at a time, eight at most.
     public static func height(contentHeight: Double, lineHeight: Double, inset: Double, minLines: Int = TextArea.minLines) -> Double {
         let lo = lineHeight * Double(minLines)
         let hi = lineHeight * Double(maxLines)

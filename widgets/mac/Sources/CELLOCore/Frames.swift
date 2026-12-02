@@ -118,6 +118,7 @@ public enum Frame: @unchecked Sendable {
     case result(Reply)
     case notification(Item)
     case settled(Settled)
+    case dismissed(ids: [Int])
     case agentAdded(Agent)
     case agentRemoved(agentID: String)
     // A frame this app doesn't know. Ignored, so a newer door can add one without breaking an older app.
@@ -176,6 +177,10 @@ public enum FrameParser {
         case "settled":
             let id = try int(dict, "id", op)
             return .settled(Settled(id: id, label: dict["label"] as? String ?? "", place: dict["where"] as? String ?? "", here: dict["here"] as? Bool ?? false, typed: dict["typed"] as? Bool ?? false))
+        case "dismissed":
+            let raw = dict["ids"] as? [Any] ?? []
+            let ids = raw.compactMap { ($0 as? Int) ?? ($0 as? NSNumber)?.intValue }
+            return .dismissed(ids: ids)
         case "agent_added":
             let agentID = try string(dict, "agent_id", op)
             return .agentAdded(Agent(agentID: agentID, name: dict["agent"] as? String ?? agentID))
@@ -245,6 +250,8 @@ public enum Request: Equatable, Sendable {
     case hello
     case subscribe
     case ack(id: Int)
+    case dismiss(id: Int)
+    case dismissAll
     case pick(id: Int, choice: Int)
     // An answer to one notification, or a message to an agent the person picked.
     case reply(target: ReplyTarget, text: String)
@@ -263,6 +270,8 @@ public enum Request: Equatable, Sendable {
         case .hello: return "hello"
         case .subscribe: return "subscribe"
         case .ack: return "ack"
+        case .dismiss: return "dismiss"
+        case .dismissAll: return "dismiss_all"
         case .pick: return "pick"
         case .reply: return "reply"
         case .pause: return "pause"
@@ -278,8 +287,8 @@ public enum Request: Equatable, Sendable {
         var o: [String: Any] = ["op": op, "ref": ref]
         switch self {
         case .hello: o["protocol"] = operatorProtocol
-        case .subscribe, .resume, .remove, .agents: break
-        case let .ack(id): o["id"] = id
+        case .subscribe, .dismissAll, .resume, .remove, .agents: break
+        case let .ack(id), let .dismiss(id): o["id"] = id
         case let .pick(id, choice):
             o["id"] = id
             o["choice"] = choice

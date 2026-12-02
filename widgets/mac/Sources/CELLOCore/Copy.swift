@@ -84,6 +84,8 @@ public enum Copy {
 
     // The panel
     public static func waitingHeader(_ count: Int) -> String { "WAITING FOR YOU · \(count)" }
+    public static let dismiss = "Dismiss"
+    public static let clearAll = "Clear all"
     public static let nothingWaiting = "Nothing needs you right now."
     public static let earlierToday = "EARLIER TODAY"
     public static let messageAnAgent = "Message an agent…"

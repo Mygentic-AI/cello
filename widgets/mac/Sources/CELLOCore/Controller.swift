@@ -198,6 +198,7 @@ public final class Controller {
         switch frame {
         case let .notification(item): run(state.receive(item))
         case let .settled(s): run(state.settled(s, now: now()))
+        case let .dismissed(ids): run(state.dismissed(ids))
         case let .agentAdded(agent): run(state.agentAdded(agent))
         case let .agentRemoved(agentID): run(state.agentRemoved(agentID))
         case .result, .unknown: return
@@ -221,6 +222,33 @@ public final class Controller {
     public func turnOn() {
         run(state.turnOn(now: now()))
         changed()
+    }
+
+    public func dismiss(_ itemID: Int, done: @escaping (String?) -> Void) {
+        client.send(.dismiss(id: itemID)) { [weak self] reply in
+            guard let self else { return }
+            if reply.ok {
+                self.run(self.state.dismissed([itemID]))
+                self.changed()
+                done(nil)
+            } else {
+                done(reply.error == "not_connected" ? Copy.notConnected : Copy.didNotReach(Copy.appName))
+            }
+        }
+    }
+
+    public func dismissAll(done: @escaping (String?) -> Void) {
+        let ids = state.waiting.map(\.id)
+        client.send(.dismissAll) { [weak self] reply in
+            guard let self else { return }
+            if reply.ok {
+                self.run(self.state.dismissed(ids))
+                self.changed()
+                done(nil)
+            } else {
+                done(reply.error == "not_connected" ? Copy.notConnected : Copy.didNotReach(Copy.appName))
+            }
+        }
     }
 
     // Each action answers nil when the door took it, or the line to show the person.

@@ -226,6 +226,18 @@ public struct AppState {
         return [.withdraw(itemID: s.id)]
     }
 
+    // Dismissed by the person: clears the card(s) cleanly without adding noise to Earlier today.
+    public mutating func dismissed(_ ids: [Int]) -> [Effect] {
+        var effects: [Effect] = []
+        for id in ids {
+            guard waiting.contains(where: { $0.id == id }) else { continue }
+            waiting.removeAll { $0.id == id }
+            unseenNews.remove(id)
+            effects.append(.withdraw(itemID: id))
+        }
+        return effects
+    }
+
     // The door took a pick or a reply for this one. A settled frame may have done this already.
     public mutating func answered(_ id: Int, what: String, card: String? = nil, now: Date) -> [Effect] {
         guard let item = item(id) else { return [] }

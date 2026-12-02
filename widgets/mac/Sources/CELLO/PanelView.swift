@@ -56,6 +56,30 @@ final class PanelModel: ObservableObject {
         }
     }
 
+    func dismiss(_ item: Item) {
+        problems[item.id] = nil
+        controller.dismiss(item.id) { [weak self] problem in
+            guard let self else { return }
+            if let problem {
+                self.problems[item.id] = problem
+            } else {
+                self.drafts[item.id] = nil
+            }
+        }
+    }
+
+    func dismissAll() {
+        controller.dismissAll { [weak self] problem in
+            guard let self else { return }
+            if let problem {
+                self.onProblem(problem)
+            } else {
+                self.drafts = [:]
+                self.problems = [:]
+            }
+        }
+    }
+
     func sendMessage() {
         let text = messageText
         controller.message(messageAgent, text: text) { [weak self] ok, line in
@@ -185,7 +209,14 @@ struct PanelView: View {
                     if state.waiting.isEmpty {
                         Text(Copy.nothingWaiting).font(.system(size: 13)).foregroundColor(muted)
                     } else {
-                        Text(Copy.waitingHeader(state.waiting.count)).font(.system(size: 12, weight: .semibold)).foregroundColor(muted)
+                        HStack {
+                            Text(Copy.waitingHeader(state.waiting.count)).font(.system(size: 12, weight: .semibold)).foregroundColor(muted)
+                            Spacer()
+                            Button(Copy.clearAll) { model.dismissAll() }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 12))
+                                .foregroundColor(muted)
+                        }
                         ForEach(state.waiting.reversed()) { item in card(item, now: now) }
                     }
                     let earlier = state.earlierToday(now: now)
@@ -308,10 +339,20 @@ struct PanelView: View {
 
     private func card(_ item: Item, now: Date) -> some View {
         VStack(alignment: .leading, spacing: PanelLayout.cardSpacing) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(title(item)).font(.system(size: 14, weight: .bold))
                 Spacer()
                 Text(Copy.ageShort(now.timeIntervalSince(item.sentAt))).font(.system(size: 12)).foregroundColor(muted)
+                Button { model.dismiss(item) } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(muted)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(Copy.dismiss)
+                .accessibilityLabel(Copy.dismiss)
             }
             if let talking = item.talkingTo {
                 Text(Copy.talkingTo(talking)).font(.system(size: 12)).foregroundColor(muted)
@@ -336,7 +377,9 @@ struct PanelView: View {
             if item.kind != .test {
                 let underChoices = item.kind == .request && !item.choices.isEmpty
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(underChoices ? Copy.orAnswer : Copy.replyLabel).font(.system(size: 12)).foregroundColor(muted)
+                    if underChoices {
+                        Text(Copy.orAnswer).font(.system(size: 12)).foregroundColor(muted)
+                    }
                     GrowingTextArea(placeholder: Copy.typeTo(item.agent), text: Binding(get: { model.drafts[item.id] ?? "" }, set: { model.drafts[item.id] = $0 }), minLines: underChoices ? PanelLayout.replyLinesUnderChoices : TextArea.minLines) { model.reply(item) }
                 }
             }

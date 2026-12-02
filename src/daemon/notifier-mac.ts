@@ -212,6 +212,8 @@ export class MacNotifier implements NotifierAdapter, DoorHandler {
     switch (op) {
       case "subscribe": return this.#subscribe(connection);
       case "ack": return this.#ack(request);
+      case "dismiss": return this.#dismiss(request);
+      case "dismiss_all": return this.#dismissAll();
       case "pick": return this.#pick(request);
       case "reply": return this.#reply(request);
       case "pause": return this.#pause(request);
@@ -243,6 +245,30 @@ export class MacNotifier implements NotifierAdapter, DoorHandler {
     this.#ctx.store.prepare("UPDATE mac_queue SET shown_at = ? WHERE id = ? AND shown_at IS NULL").run(Date.now(), id);
     for (const wake of [...(this.#waiting.get(id) ?? [])]) wake();
     return Promise.resolve({});
+  }
+
+  // Dismissed in the panel: clears the card on this Mac without sending anything to the agent.
+  #dismiss(request: Record<string, unknown>): Promise<DoorReply> {
+    const id = this.#idIn(request);
+    const now = Date.now();
+    this.#ctx.store.prepare("UPDATE mac_queue SET text = '', shown_at = COALESCE(shown_at, ?), done_at = ? WHERE id = ? AND done_at IS NULL").run(now, now, id);
+    for (const wake of [...(this.#waiting.get(id) ?? [])]) wake();
+    this.#push({ op: "dismissed", ids: [id] });
+    return Promise.resolve({ fields: { id } });
+  }
+
+  #dismissAll(): Promise<DoorReply> {
+    const rows = this.#ctx.store.prepare("SELECT id FROM mac_queue WHERE done_at IS NULL ORDER BY id").all() as { id: number }[];
+    const ids = rows.map((row) => row.id);
+    if (ids.length > 0) {
+      const now = Date.now();
+      this.#ctx.store.prepare("UPDATE mac_queue SET text = '', shown_at = COALESCE(shown_at, ?), done_at = ? WHERE done_at IS NULL").run(now, now);
+      for (const id of ids) {
+        for (const wake of [...(this.#waiting.get(id) ?? [])]) wake();
+      }
+      this.#push({ op: "dismissed", ids });
+    }
+    return Promise.resolve({ fields: { ids } });
   }
 
   async #pick(request: Record<string, unknown>): Promise<DoorReply> {

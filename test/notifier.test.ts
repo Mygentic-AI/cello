@@ -1159,3 +1159,38 @@ test("the Mac keeps a message until a day after it was shown, a question until i
   assert.ok(Number(question["age_seconds"]) >= 25 * 60 * 60);
   await app.close();
 });
+
+test("dismiss clears a single notification and dismiss_all clears everything without messaging the agent", async () => {
+  const { notifiers, store, door } = await withMac();
+  await notifiers.add(AGENT, { type: "mac" });
+  const { app } = await StandInMacApp.open(door);
+  await notifiers.notify(AGENT, { kind: "message", text: "News one" });
+  await notifiers.notify(AGENT, { kind: "request", text: "Question one?", choices: "Yes|No" });
+  await notifiers.notify(AGENT, { kind: "message", text: "News two" });
+  const n1 = await app.waitFor((f) => f["op"] === "notification" && f["text"] === "News one", "news one");
+  const q1 = await app.waitFor((f) => f["op"] === "notification" && f["text"] === "Question one?", "question one");
+  const n2 = await app.waitFor((f) => f["op"] === "notification" && f["text"] === "News two", "news two");
+
+  // Dismiss one item: marks it done in mac_queue, pushes dismissed, sends nothing to the agent.
+  const one = await app.request({ op: "dismiss", id: n1["id"] });
+  assert.deepEqual([one["ok"], one["id"]], [true, n1["id"]]);
+  const pushedOne = await app.waitFor((f) => f["op"] === "dismissed" && Array.isArray(f["ids"]) && f["ids"].includes(n1["id"]), "dismissed frame for one");
+  assert.deepEqual(pushedOne["ids"], [n1["id"]]);
+  assert.equal(handed.length, 0, "dismiss never sends a message to the agent");
+
+  // Dismiss all remaining (both request and message): clears everything waiting.
+  const all = await app.request({ op: "dismiss_all" });
+  assert.deepEqual([all["ok"], all["ids"]], [true, [q1["id"], n2["id"]]]);
+  const pushedAll = await app.waitFor((f) => f["op"] === "dismissed" && Array.isArray(f["ids"]) && f["ids"].length === 2, "dismissed frame for all");
+  assert.deepEqual(pushedAll["ids"], [q1["id"], n2["id"]]);
+  assert.equal(handed.length, 0, "dismiss_all never sends a message to the agent");
+
+  // Reconnecting gets an empty backlog, and every row's text is emptied.
+  await app.close();
+  const again = await StandInMacApp.open(door);
+  await settle();
+  assert.ok(!again.app.frames.some((f) => f["op"] === "notification"), "dismissed items do not return on reconnect");
+  const remaining = store.prepare("SELECT count(*) AS c FROM mac_queue WHERE done_at IS NULL OR text != ''").get() as { c: number };
+  assert.equal(remaining.c, 0);
+  await again.app.close();
+});

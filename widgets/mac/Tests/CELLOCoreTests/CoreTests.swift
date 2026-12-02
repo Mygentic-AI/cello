@@ -57,6 +57,8 @@ final class FrameTests: XCTestCase {
         XCTAssertNil(r.fields["op"])
         guard case let .settled(s) = try FrameParser.parse(#"{"op":"settled","id":3,"label":"Not yet","where":"Telegram","here":false,"typed":false}"#) else { return XCTFail() }
         XCTAssertEqual(s, Settled(id: 3, label: "Not yet", place: "Telegram", here: false, typed: false))
+        guard case let .dismissed(ids) = try FrameParser.parse(#"{"op":"dismissed","ids":[3,7]}"#) else { return XCTFail() }
+        XCTAssertEqual(ids, [3, 7])
         guard case let .agentAdded(a) = try FrameParser.parse(#"{"op":"agent_added","agent_id":"bb","agent":"Bea"}"#) else { return XCTFail() }
         XCTAssertEqual(a, Agent(agentID: "bb", name: "Bea"))
         guard case let .agentRemoved(id) = try FrameParser.parse(#"{"op":"agent_removed","agent_id":"bb"}"#) else { return XCTFail() }
@@ -86,6 +88,12 @@ final class FrameTests: XCTestCase {
         XCTAssertNil(message["id"])
         let pause = try decoded(.pause(until: t0))
         XCTAssertEqual((pause["until"] as? String).flatMap(parseISODate), t0)
+        let dismiss = try decoded(.dismiss(id: 5))
+        XCTAssertEqual(dismiss["op"] as? String, "dismiss")
+        XCTAssertEqual(dismiss["id"] as? Int, 5)
+        let dismissAll = try decoded(.dismissAll)
+        XCTAssertEqual(dismissAll["op"] as? String, "dismiss_all")
+        XCTAssertNil(dismissAll["id"])
         XCTAssertEqual(try decoded(.remove)["ref"] as? String, "ref-12345678")
     }
 
@@ -609,9 +617,9 @@ final class TextAreaTests: XCTestCase {
         XCTAssertEqual(TextArea.onReturn(shift: false, option: false, composing: true), .leave)
     }
 
-    func testTheBoxIsThreeLinesEmptyGrowsWithTheTextAndStopsAtEight() {
+    func testTheBoxIsOneLineEmptyGrowsWithTheTextAndStopsAtEight() {
         let line = 16.0
-        XCTAssertEqual(TextArea.height(contentHeight: 0, lineHeight: line, inset: 5), 3 * line + 10)
+        XCTAssertEqual(TextArea.height(contentHeight: 0, lineHeight: line, inset: 5), 1 * line + 10)
         XCTAssertEqual(TextArea.height(contentHeight: 5 * line, lineHeight: line, inset: 5), 5 * line + 10)
         XCTAssertEqual(TextArea.height(contentHeight: 40 * line, lineHeight: line, inset: 5), 8 * line + 10)
     }
@@ -651,10 +659,10 @@ final class PanelSizeTests: XCTestCase {
             let list = whole - PanelLayout.chrome
             return PanelSize.listHeight(content: list, chrome: PanelLayout.chrome, screen: screen) == list
         }
-        XCTAssertTrue(fits(owners, questionLines: 2), "\(PanelLayout.oneQuestion(choices: 8, questionLines: 2, talkingTo: true)) against \(owners * PanelSize.screenShare)")
-        XCTAssertTrue(fits(air, questionLines: 1), "\(PanelLayout.oneQuestion(choices: 8, questionLines: 1, talkingTo: true)) against \(air * PanelSize.screenShare)")
-        // The limit, stated: a third line of question on the owner's screen no longer fits.
-        XCTAssertFalse(fits(owners, questionLines: 3))
+        XCTAssertTrue(fits(owners, questionLines: 3), "\(PanelLayout.oneQuestion(choices: 8, questionLines: 3, talkingTo: true)) against \(owners * PanelSize.screenShare)")
+        XCTAssertTrue(fits(air, questionLines: 2), "\(PanelLayout.oneQuestion(choices: 8, questionLines: 2, talkingTo: true)) against \(air * PanelSize.screenShare)")
+        // The limit, stated: a fourth line of question on the owner's screen no longer fits.
+        XCTAssertFalse(fits(owners, questionLines: 4))
         // Still easy to hit with a mouse.
         XCTAssertGreaterThanOrEqual(PanelLayout.choiceHeight, 28)
     }
@@ -997,5 +1005,64 @@ final class LockedRemoveTests: XCTestCase {
         XCTAssertTrue(waitUntil { one != nil && all != nil })
         XCTAssertEqual([one, all], [Copy.removeAgentLocked("Ann"), Copy.removeLocked])
         XCTAssertEqual(c.state.agents.map(\.name), ["Ann"], "nothing removed")
+    }
+}
+
+final class DismissTests: XCTestCase {
+    func testDismissingClearsAnyKindWithdrawsBannersAndLeavesEarlierTodayClean() {
+        var s = live()
+        _ = s.receive(item(1, kind: .message))
+        _ = s.receive(item(2, kind: .request))
+        _ = s.receive(item(3, kind: .test))
+        XCTAssertEqual(s.look(at: t0), .waiting)
+
+        XCTAssertEqual(s.dismissed([1]), [.withdraw(itemID: 1)])
+        XCTAssertEqual(s.waiting.map(\.id), [2, 3])
+        XCTAssertFalse(s.unseenNews.contains(1))
+        XCTAssertTrue(s.earlier.isEmpty)
+
+        XCTAssertEqual(s.dismissed([2, 3]), [.withdraw(itemID: 2), .withdraw(itemID: 3)])
+        XCTAssertTrue(s.waiting.isEmpty)
+        XCTAssertEqual(s.look(at: t0), .plain)
+        XCTAssertTrue(s.earlier.isEmpty)
+    }
+
+    func testControllerDismissAndDismissAllTalkToTheDoor() {
+        let door = FakeDoor()
+        defer { door.close() }
+        door.answer = { r in
+            switch r["op"] as? String {
+            case "subscribe": return ["op": "result", "ref": r["ref"] ?? "", "ok": true, "agents": [["agent_id": "aa", "agent": "Ann"]], "paused_until": NSNull()]
+            default: return ["op": "result", "ref": r["ref"] ?? "", "ok": true]
+            }
+        }
+        door.then = { r in
+            guard r["op"] as? String == "subscribe" else { return [] }
+            return [
+                ["op": "notification", "id": 1, "agent_id": "aa", "agent": "Ann", "kind": "message", "text": "News", "choices": [], "sent_at": "2026-11-18T13:32:00Z"],
+                ["op": "notification", "id": 2, "agent_id": "aa", "agent": "Ann", "kind": "request", "text": "Approve?", "choices": ["Yes", "No"], "sent_at": "2026-11-18T13:33:00Z"],
+            ]
+        }
+        let c = Controller(socketPath: door.path, turnedOn: true)
+        c.catchUpWindow = 0.05
+        c.start()
+        defer { c.stop() }
+        XCTAssertTrue(waitUntil(3) { c.state.waiting.count == 2 && !c.state.catchingUp })
+
+        var oneErr: String?? = .none
+        c.dismiss(1) { oneErr = .some($0) }
+        XCTAssertTrue(waitUntil { oneErr != nil })
+        XCTAssertEqual(oneErr, .some(nil))
+        XCTAssertEqual(c.state.waiting.map(\.id), [2])
+
+        var allErr: String?? = .none
+        c.dismissAll { allErr = .some($0) }
+        XCTAssertTrue(waitUntil { allErr != nil })
+        XCTAssertEqual(allErr, .some(nil))
+        XCTAssertTrue(c.state.waiting.isEmpty)
+
+        let ops = door.requests.compactMap { $0["op"] as? String }
+        XCTAssertTrue(ops.contains("dismiss"))
+        XCTAssertTrue(ops.contains("dismiss_all"))
     }
 }
