@@ -1,6 +1,6 @@
 {
   "name": "@cello-protocol/cli",
-  "version": "0.0.337",
+  "version": "0.0.338",
   "type": "module",
   "engines": {
     "node": ">=24.7"
