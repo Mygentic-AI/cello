@@ -157,6 +157,15 @@ function named(params: Record<string, unknown>): string {
   return engine.resolveAgent(text(params, "agent"));
 }
 
+// Read-only server-wide lookups (such as directory discovery) take no hold and need no --agent when one exists here.
+function anyAgent(params: Record<string, unknown>): string {
+  if (typeof params["agent"] === "string" && params["agent"].length > 0) return engine.resolveAgent(params["agent"]);
+  const agents = (engine.agents() as { agents: { agent_id: string; online: boolean }[] }).agents;
+  const chosen = agents.find((a) => a.online) ?? agents[0];
+  if (!chosen) throw new LocalError("no_agent", "No agent is set up on this machine yet. Run: cello setup");
+  return chosen.agent_id;
+}
+
 // One answer per agent this daemon holds, all at once, so a slow issuer costs the call one wait rather than one per agent.
 // Every failure is that agent's line, with its code and words, and never the whole call's: one agent can't stop the rest.
 async function eachAgent(work: (agentHex: string) => Promise<unknown>): Promise<unknown> {
@@ -425,7 +434,7 @@ async function handle(socket: Socket | undefined, method: string, params: Record
     case "discover_agents":
     case "discover_channels": {
       const options = { query: optionalText(params, "query"), tags: optionalText(params, "tags"), match: optionalText(params, "match"), cursor: optionalText(params, "cursor"), limit: typeof params["limit"] === "number" ? params["limit"] : undefined };
-      return discovery.search(acting(params), method === "discover_agents" ? "agent" : "channel", options);
+      return discovery.search(anyAgent(params), method === "discover_agents" ? "agent" : "channel", options);
     }
     case "listing_publish":
       return discovery.publish(acting(params), { channel: optionalText(params, "channel"), name: text(params, "name"), description: optionalText(params, "description"), tags: optionalText(params, "tags"), language: optionalText(params, "language") });
@@ -446,7 +455,7 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       return discovery.show(acting(params), optionalText(params, "channel"));
     }
     case "discover_show":
-      return discovery.showOne(acting(params), text(params, "target"));
+      return discovery.showOne(anyAgent(params), text(params, "target"));
     case "issuer_trust": {
       const agent = named(params);
       if (params["person_confirmed"] !== true) throw new LocalError("person_required", `This would count signals from ${engine.wallet.describeIssuerOf(agent, text(params, "hash"))} as verified on this machine. Anyone can create an issuer, so this weakens a guard. Nothing changed. Only a human operator at their own terminal can do this, with the cello command.`);
