@@ -30,9 +30,15 @@ export const INVITE_LINES = {
   alreadyHello: (name: string) => `The agent that calls itself "${name}" is in your contacts.`,
 };
 
+export const PRIVACY_URL = "https://celloprotocol.com/privacy";
+export const TERMS_URL = "https://celloprotocol.com/terms";
+export const TERMS_NOTICE = `By continuing, you accept our Privacy Policy (${PRIVACY_URL}) and Terms of Use (${TERMS_URL}).`;
+
 export const SETUP_HELP = `Usage: cello setup [--name <agent>] [--email <address>] [--email-code <code>] [--invite <code>] [--code <code>] [--server <url>] [--issuer <url>] [--concierge <address>] [--install-mcp] [--yes] [--json]
 
 Set up CELLO on this machine: start the daemon (the background service that keeps agents connected), create an agent's key, check your email with a code we send (or redeem a setup code), get a verified email or phone signal, register, and say hello to CELLO Hello World. Run it again and it changes nothing.
+
+${TERMS_NOTICE}
 
 At a terminal it asks for the agent's name, your email and the emailed code, one at a time. With no terminal it never asks: give the values as flags, in two runs, because the code is sent by the first:
   cello setup --yes --name Ann --email ann@example.com
@@ -56,6 +62,8 @@ export interface SetupHost {
   ask(question: string): Promise<string>;
   rememberAgent(agentId: string): void;
   caller: string;
+  isTTY?: boolean;
+  say?: (line: string) => void;
 }
 
 class SetupFailed extends Error {
@@ -86,8 +94,8 @@ function options(args: string[]): Record<string, string | true> {
 const CODE_WAIT_MS = 30_000;
 
 // Reads to the end of standard input, and gives up after a while, so a pipe nobody closes can't hold setup for good.
-function codeFromStandardInput(flag = "code"): Promise<string> {
-  if (process.stdin.isTTY) throw new SetupFailed("code_not_piped", `--${flag} - reads the code from standard input, and this is a terminal. Pipe it in, for example: printf %s "$CODE" | cello setup --${flag} -`);
+function codeFromStandardInput(flag = "code", stdinIsTTY?: boolean): Promise<string> {
+  if (stdinIsTTY ?? (process.stdin.isTTY === true)) throw new SetupFailed("code_not_piped", `--${flag} - reads the code from standard input, and this is a terminal. Pipe it in, for example: printf %s "$CODE" | cello setup --${flag} -`);
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     const timer = setTimeout(() => {
@@ -122,7 +130,7 @@ type EmailRoute = { done: true; agent: Enrolled } | { done: false; name: string;
 
 // The email route: name, then email, then the code. The key is made when the code is asked for, so a run cut short leaves
 // only that key, and the next run sends a new code for it. Without a terminal it asks nothing: it sends the code and stops.
-async function emailRoute(client: IpcClient, host: SetupHost, flags: Record<string, string | true>, interactive: boolean, say: (line: string) => void): Promise<EmailRoute> {
+async function emailRoute(client: IpcClient, host: SetupHost, flags: Record<string, string | true>, interactive: boolean, say: (line: string) => void, showTermsOnce: () => void): Promise<EmailRoute> {
   const text = (name: string): string | undefined => (typeof flags[name] === "string" ? flags[name] : undefined);
   const { agents } = await client.call("status", {}) as { agents: { name: string; agent_id: string }[] };
   const given = text("name");
@@ -139,6 +147,7 @@ async function emailRoute(client: IpcClient, host: SetupHost, flags: Record<stri
     }
     if (email === undefined) {
       if (!interactive) throw new SetupFailed("email_required", "No setup code and no email. Give --email <address> to get a code, or --code <code>. Nothing was set up.");
+      showTermsOnce();
       email = await host.ask("What's your email? We'll send a 6-digit code to check it's yours.\n> ");
       if (email === "") throw new SetupFailed("email_required", "No email was given. Nothing was set up.");
       if (!EMAIL_SHAPE.test(email)) {
@@ -147,6 +156,7 @@ async function emailRoute(client: IpcClient, host: SetupHost, flags: Record<stri
         continue;
       }
     }
+    showTermsOnce();
     try {
       const started = await client.call("enroll_start", { name, email }) as { already_set_up?: boolean } & Enrolled;
       if (started.already_set_up) return { done: true, agent: started };
@@ -163,6 +173,7 @@ async function emailRoute(client: IpcClient, host: SetupHost, flags: Record<stri
     say(sends === 1 && !earlier ? `A 6-digit code is on its way to ${email}. It can take a minute.` : `A new code is on its way to ${email}. Only the newest code works.`);
     if (!interactive) return { done: false, name, email };
     say("Not there? Check spam. Wrong address? Press Enter with no code to give a different one.");
+    showTermsOnce();
     for (;;) {
       const typed = await host.ask("Type the code from the email:\n> ");
       if (typed === "") break;
@@ -197,7 +208,8 @@ async function moveOldVersion(host: SetupHost, say: (line: string) => void): Pro
   const home = celloHome();
   if (!holdsOldVersion(home)) return;
   const target = `${home}-old`;
-  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new SetupFailed("old_version_data", oldVersionMessage(home));
+  const tty = host.isTTY ?? (process.stdin.isTTY === true && process.stdout.isTTY === true);
+  if (!tty) throw new SetupFailed("old_version_data", oldVersionMessage(home));
   const [oldDaemon, oldGateway] = oldVersionEndpoints(home) as [string, string];
   if (await answers(oldDaemon) || await answers(oldGateway)) throw new SetupFailed("old_version_running", `The old version of CELLO is still running from ${home}. Stop it, or restart this machine, then run the same command again. Nothing changed.`);
   if (existsSync(target)) throw new SetupFailed("old_version_data", `${home} holds data from the old version, and ${target} already exists, so it can't be moved there. Move one of them yourself, then run the same command again. Nothing changed.`);
@@ -208,7 +220,7 @@ async function moveOldVersion(host: SetupHost, say: (line: string) => void): Pro
   say(`Moved it to ${target}.`);
 }
 
-async function daemon(host: SetupHost, server: string | undefined, yes: boolean, say: (line: string) => void): Promise<IpcClient> {
+async function daemon(host: SetupHost, server: string | undefined, yes: boolean, say: (line: string) => void, showTermsOnce: () => void): Promise<IpcClient> {
   try {
     const running = await IpcClient.connect(socketPath());
     const status = await running.call("status") as { server: string };
@@ -219,9 +231,11 @@ async function daemon(host: SetupHost, server: string | undefined, yes: boolean,
   }
   const firstTime = !existsSync(databasePath());
   const explain = `CELLO runs a small background program on this machine. It holds your agents' keys and conversations in an encrypted database in ${celloHome()}, and talks to ${server ?? (firstTime ? DEFAULT_SERVER_URL : "your server")}. Messages are end-to-end encrypted, so that server can't read them. It runs until you run cello logout or restart this machine.`;
+  const stdinIsTTY = host.isTTY ?? (process.stdin.isTTY === true);
   if (!yes) {
-    if (!process.stdin.isTTY) throw new SetupFailed("consent_required", `${explain} Nothing was started. Run this at a terminal to be asked, or with --yes if the person who owns this machine agreed.`);
+    if (!stdinIsTTY) throw new SetupFailed("consent_required", `${explain} ${firstTime ? `${TERMS_NOTICE} ` : ""}Nothing was started. Run this at a terminal to be asked, or with --yes if the person who owns this machine agreed.`);
     say(explain);
+    if (firstTime) showTermsOnce();
     const answer = (await host.ask("Start it? [y/N] ")).toLowerCase();
     if (answer !== "y" && answer !== "yes") throw new SetupFailed("declined", "Nothing was started or changed.");
   }
@@ -275,7 +289,14 @@ async function heardOnThisMachine(client: IpcClient, address: string): Promise<b
 
 export async function setup(args: string[], host: SetupHost): Promise<number> {
   const asJson = args.includes("--json");
-  const say = (line: string): void => { if (!asJson) process.stdout.write(`${line}\n`); };
+  const emit = host.say ?? ((line: string): void => { process.stdout.write(`${line}\n`); });
+  const say = (line: string): void => { if (!asJson) emit(line); };
+  let termsShown = false;
+  const showTermsOnce = (): void => {
+    if (termsShown) return;
+    termsShown = true;
+    say(TERMS_NOTICE);
+  };
   const refuse = (code: string, message: string): number => {
     process.stderr.write(asJson ? `${JSON.stringify({ error: code, message })}\n` : `✗ ${message}\n`);
     return 1;
@@ -287,22 +308,23 @@ export async function setup(args: string[], host: SetupHost): Promise<number> {
     // --code - takes the code from standard input, so it never sits in a command line or in shell history.
     // Before anything is read from standard input, so a clash never waits on a pipe.
     if (text("code") && (text("email") || text("email-code"))) return refuse("bad_argument", "Give a setup code or an email, not both.");
-    const code = text("code") === "-" ? await codeFromStandardInput() : text("code");
+    const code = text("code") === "-" ? await codeFromStandardInput("code", host.isTTY) : text("code");
     const email = text("email");
     if (email !== undefined && !EMAIL_SHAPE.test(email)) return refuse("bad_email", `${NOT_AN_EMAIL} Nothing was set up.`);
     // JSON is for a program reading the answer, so it never gets prompts mixed into it.
-    const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true && !text("email-code") && !asJson;
+    const isTTY = host.isTTY ?? (process.stdin.isTTY === true && process.stdout.isTTY === true);
+    const interactive = isTTY && !text("email-code") && !asJson;
     // Without a terminal nothing can be asked, so what's missing is said now, before anything starts.
     if (!code && !interactive && !existsSync(databasePath())) {
       if (!email && !text("email-code")) return refuse("email_required", "No setup code and no email. Give --email <address> to get a code, or --code <code>. Nothing was set up.");
       if (!text("name")) return refuse("name_required", "Give the agent a name with --name. Nothing was set up.");
     }
-    const givenEmailCode = text("email-code") === "-" ? await codeFromStandardInput("email-code") : text("email-code");
+    const givenEmailCode = text("email-code") === "-" ? await codeFromStandardInput("email-code", host.isTTY) : text("email-code");
     const emailCode = givenEmailCode === undefined ? undefined : emailCodeShape(givenEmailCode);
     if (emailCode === null) return refuse("bad_code", `${NOT_SIX_DIGITS} Run the same command with those six digits. Nothing was used.`);
     await moveOldVersion(host, say);
 
-    client = await daemon(host, text("server"), flags["yes"] === true, say);
+    client = await daemon(host, text("server"), flags["yes"] === true, say, showTermsOnce);
     const server = await waitForServer(client);
     for (const [flag, setting] of [["issuer", "issuer_url"], ["concierge", "concierge_address"]] as const) {
       const value = text(flag);
@@ -313,16 +335,18 @@ export async function setup(args: string[], host: SetupHost): Promise<number> {
 
     let agent: Enrolled;
     let byEmail = emailCode !== undefined;
+    if (code) showTermsOnce();
     try {
       agent = await client.call("enroll_agent", { name: text("name"), code, ...(emailCode ? { email_code: emailCode } : {}) }) as Enrolled;
     } catch (err: unknown) {
       // No setup code and nothing on this machine to copy from: the email route. A setup code that failed stops here.
       if (!(err instanceof DaemonRefused) || err.code !== "code_required" || code) throw err;
-      const route = await emailRoute(client, host, flags, interactive, say);
+      const route = await emailRoute(client, host, flags, interactive, say, showTermsOnce);
       if (!route.done) {
         // Pasted as printed, it must finish the job: consent and a skipped Concierge last one run, so they're carried over.
         // The server and issuer were saved in the database by this run.
         const carried = [flags["yes"] === true ? " --yes" : "", skipConcierge ? " --concierge none" : "", text("invite") ? ` --invite ${shellWord(text("invite") as string)}` : ""].join("");
+        showTermsOnce();
         say(`Code sent to ${route.email}. Next: printf %s "$EMAILED_CODE" | cello setup${carried} --name ${shellWord(route.name)} --email-code -`);
         if (asJson) process.stdout.write(`${JSON.stringify({ ok: true, done: false, next: "email_code", name: route.name })}\n`);
         return 0;
