@@ -2052,7 +2052,12 @@ export class Engine {
       const issuers = this.#issuersOf(row.agent_id);
       if (issuers.length === 0) continue;
       const signer = await signerFromSeeds({ ed: row.ed_seed, pq: row.pq_seed });
-      const chosen: StatusReason = row.reason === "compromise" ? StatusReason.compromise : StatusReason.owner_request;
+      const chosen: StatusReason =
+        row.reason === "compromise"
+          ? StatusReason.compromise
+          : row.reason === "lost_machine"
+            ? StatusReason.lost_machine
+            : StatusReason.owner_request;
       const fields = { agentId: signer.id, status: AgentStatus.retired, reason: chosen, issuer: StatusIssuer.agent, issuerId: signer.id, issuedAt: Date.now() };
       const encoded = JSON.stringify(signedStatusStatement.encode({ fields, signature: await signer.sign(STATUS_DOMAIN, statusStatementBytes(fields)) }));
       for (const url of issuers) pending.push({ agentId: signer.id, url, statement: encoded });
@@ -2083,7 +2088,11 @@ export class Engine {
       this.#store.removeFromOutbox(row);
     } catch (err: unknown) {
       if (err instanceof IssuerUnreachable) return;
-      this.#store.removeFromOutbox(row);
+      try {
+        this.#store.removeFromOutbox(row);
+      } catch {
+        return;
+      }
       logEvent("agent.status_refused", { agent: toHex(row.agent_id), server: row.server_url, code: err instanceof IssuerRefused ? err.reason : "failed" });
     } finally {
       this.#issuerOutboxBusy.delete(key);
