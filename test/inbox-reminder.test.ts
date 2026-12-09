@@ -2,7 +2,7 @@
 // silent when unread === 0; tailored to MCP vs CLI caller surface when unread > 0 across other conversations.
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,10 +14,10 @@ import { ZERO_HASH, toHex } from "../src/protocol/encode.ts";
 import { type Signer, generateIdentitySeeds, signerFromSeeds } from "../src/protocol/identity.ts";
 import { deriveSessionSecrets, generateSessionEphemeral } from "../src/protocol/key-agreement.ts";
 import { EMPTY_ROOT, RunningMerkle } from "../src/protocol/merkle.ts";
-import { mlKemDecapsulate } from "../src/protocol/ml-kem.ts";
+import { mlKemDecapsulate, mlKemEncapsulate } from "../src/protocol/ml-kem.ts";
 import { deriveSessionSalt, generateSaltContribution, saltedContentHash } from "../src/protocol/salt.ts";
-import { EntryKind, EntryMode, type EntryFields, ackBytes, assignmentBytes, bodyBytes, ciphertextHash, confirmBytes, entryBytes, entryHash, offerBytes, serverAuthBytes, structureHash } from "../src/protocol/structures.ts";
-import { PROTOCOL_VERSION, type WireSigned, fromB64, identityCodec, signatureCodec, signedAccept, signedAck, signedAssignment, signedConfirm, signedEntry, signedOffer, toB64 } from "../src/protocol/wire.ts";
+import { EntryKind, EntryMode, type EntryFields, ackBytes, assignmentBytes, bodyBytes, ciphertextHash, confirmBytes, entryBytes, entryHash, offerBytes, refuseBytes, serverAuthBytes, structureHash } from "../src/protocol/structures.ts";
+import { PROTOCOL_VERSION, type WireSigned, fromB64, identityCodec, signatureCodec, signedAccept, signedAck, signedAssignment, signedConfirm, signedEntry, signedOffer, signedRefuse, toB64 } from "../src/protocol/wire.ts";
 import { inboxReminder, isMcpCaller } from "../src/daemon/inbox-reminder.ts";
 import { IpcClient } from "../src/ipc/client.ts";
 import { toolParams } from "../src/mcp-tools.ts";
@@ -34,7 +34,13 @@ test("inboxReminder emits nothing when unread === 0 and tailors wording to MCP v
   const mcpSingle = inboxReminder({ messages: 1, conversations: 1 }, toolParams({}, "hermes"));
   assert.deepEqual(mcpSingle, {
     inbox_unread: { messages: 1, conversations: 1 },
-    inbox_reminder: "Your inbox has 1 unread message waiting across 1 conversation. Call cello_inbox to check them.",
+    inbox_reminder: "Your inbox has 1 unread message waiting across 1 conversation. Call cello_inbox to check it.",
+  });
+
+  const cliSingle = inboxReminder({ messages: 1, conversations: 1 }, { caller: "cli" });
+  assert.deepEqual(cliSingle, {
+    inbox_unread: { messages: 1, conversations: 1 },
+    inbox_reminder: "Your inbox has 1 unread message waiting across 1 conversation. Run `cello inbox` to check it.",
   });
 
   const cliPlural = inboxReminder({ messages: 3, conversations: 2 }, { caller: "cli" });
@@ -77,6 +83,8 @@ test("daemon attaches inbox reminder to initiate-session and close-session only 
   }
   const sessions = new Map<string, SessionState>();
   let time = 1_000_000;
+  let withdrawShouldFail = false;
+  let refuseNextOffer = false;
 
   const wss = new WebSocketServer({ port: 0 });
   await new Promise((resolve) => wss.once("listening", resolve));
@@ -98,8 +106,39 @@ test("daemon attaches inbox reminder to initiate-session and close-session only 
             return answer({ ok: true, standing: { status: "active", reason: "none", record: null } });
           case "lookup": return answer({ identity: identityCodec.encode(peerB.publicIdentity), encryptionKey: null });
           case "session.list": return answer({ sessions: [] });
-          case "session.offer": return answer({ ok: true });
-          case "session.withdraw": return answer({ withdrawn: true });
+          case "session.offer": {
+            answer({ ok: true });
+            if (refuseNextOffer) {
+              refuseNextOffer = false;
+              const offerWire = p["offer"] as WireSigned;
+              const decodedOffer = signedOffer.decode(offerWire);
+              const encap = await mlKemEncapsulate(decodedOffer.fields.mlKemPublic);
+              const rKey = new Uint8Array(createHash("sha256").update("cello-session-refusal").update(encap.sharedSecret).digest());
+              const sealedReason = sealSessionContent(rKey, new TextEncoder().encode(JSON.stringify({ code: "busy" })));
+              const refuseFields = { offerHash: structureHash(decodedOffer.bytes), mlKemCiphertext: encap.ciphertext, sealedReason };
+              const refusal = signedRefuse.encode({ fields: refuseFields, signature: await peerB.sign("cello-session-refuse", refuseBytes(refuseFields)) });
+              socket.send(JSON.stringify({
+                v: PROTOCOL_VERSION,
+                push: "session",
+                agent: targetAgentHex,
+                data: {
+                  offer: offerWire,
+                  accept: null,
+                  confirm: null,
+                  assignment: null,
+                  refusal,
+                  greeting: null,
+                  callerIdentity: targetIdentity,
+                  calleeIdentity: identityCodec.encode(peerB.publicIdentity),
+                  state: "refused",
+                  tip: 0,
+                  stopped: false,
+                },
+              }));
+            }
+            return;
+          }
+          case "session.withdraw": return answer({ withdrawn: !withdrawShouldFail });
           case "session.accept": {
             accepted?.(p["accept"] as WireSigned);
             return answer({ ok: true });
@@ -245,6 +284,22 @@ test("daemon attaches inbox reminder to initiate-session and close-session only 
     assert.equal(closeUnreadCli.closed, true);
     assert.deepEqual(closeUnreadCli.inbox_unread, { messages: 2, conversations: 1 });
     assert.match(closeUnreadCli.inbox_reminder ?? "", /Run `cello inbox` to check them\./);
+
+    // 5b. When initiate-session is refused, no inbox reminder is attached even though session A has unread messages.
+    refuseNextOffer = true;
+    const initRefused = await client.call("initiate_session", toolParams({ agent: targetAgentHex, target: toHex(peerB.id), wait_seconds: 2, force: true }, "mcp:test-1")) as Record<string, unknown>;
+    assert.equal(initRefused["state"], "refused");
+    assert.equal(initRefused["inbox_unread"], undefined);
+    assert.equal(initRefused["inbox_reminder"], undefined);
+
+    // 5c. When close-session returns closed: false (not withdrawn), no inbox reminder is attached even though session A has unread messages.
+    const initForFailedClose = await client.call("initiate_session", toolParams({ agent: targetAgentHex, target: toHex(peerB.id), wait_seconds: 0.05, force: true }, "mcp:test-1")) as { session_id: string };
+    withdrawShouldFail = true;
+    const closeNotClosed = await client.call("close_session", toolParams({ agent: targetAgentHex, session_id: initForFailedClose.session_id, force: true }, "mcp:test-1")) as Record<string, unknown>;
+    withdrawShouldFail = false;
+    assert.equal(closeNotClosed["closed"], false);
+    assert.equal(closeNotClosed["inbox_unread"], undefined);
+    assert.equal(closeNotClosed["inbox_reminder"], undefined);
 
     // 6. Closing session A itself (the only session with unread) reports NO other-conversation inbox reminder.
     const closeSessionA = await client.call("close_session", toolParams({ agent: targetAgentHex, session_id: toHex(sessionA.id), force: true }, "mcp:test-1")) as Record<string, unknown>;

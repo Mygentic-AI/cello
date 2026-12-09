@@ -19,11 +19,13 @@ import { serverAuthBytes } from "../src/protocol/structures.ts";
 import { PROTOCOL_VERSION, fromB64, identityCodec, signatureCodec, toB64 } from "../src/protocol/wire.ts";
 import { LocalError } from "../src/daemon/errors.ts";
 import { changeSetting } from "../src/daemon/settings.ts";
+import { ENDORSEMENT_DRAFT_TTL_MS, MAX_PENDING_ENDORSEMENT_DRAFTS, SignalStore, ensureSignalSchema } from "../src/daemon/signal-store.ts";
 import { Store } from "../src/daemon/store.ts";
 import { Wallet, type WalletHooks } from "../src/daemon/wallet.ts";
 import { DaemonRefused, IpcClient } from "../src/ipc/client.ts";
 import { OPERATIONS, hasTool, onHelpPage } from "../src/ipc/operations.ts";
 import { TOOL_OPERATIONS, inputSchema, toolParams } from "../src/mcp-tools.ts";
+import { formatConfirmPreview } from "../src/terminal-preview.ts";
 
 const fill = (byte: number, length = 32): Uint8Array => new Uint8Array(length).fill(byte);
 const annSeeds = { ed: fill(21), pq: fill(22) };
@@ -256,9 +258,14 @@ test("daemon enforces human-only approval and decline over IPC while allowing MC
     assert.equal(approved.signal_hash, "e".repeat(64));
     assert.equal(iss.asked.length, 1);
 
-    // Second draft declined by CLI without touching issuer
+    // Second draft: CLI without person_confirmed gets person_required even when caller === "cli"
     const d2 = await client.call("signals_endorse_propose", toolParams({ agent: "Alice", subject: carolHex, statement: "Draft to decline." }, "mcp:session-1")) as { draft_id: string };
-    const declined = await client.call("signals_endorse_decline", { agent: "Alice", draft_id: d2.draft_id, caller: "cli" }) as { declined: boolean };
+    await assert.rejects(
+      client.call("signals_endorse_decline", { agent: "Alice", draft_id: d2.draft_id, caller: "cli" }),
+      (e: unknown) => e instanceof DaemonRefused && e.code === "person_required" && e.message.includes("Draft to decline.") && e.message.includes(carolHex),
+    );
+    // CLI with person_confirmed succeeds without touching issuer
+    const declined = await client.call("signals_endorse_decline", { agent: "Alice", draft_id: d2.draft_id, caller: "cli", person_confirmed: true }) as { declined: boolean };
     assert.equal(declined.declined, true);
     assert.equal(iss.asked.length, 1);
     assert.deepEqual((await client.call("signals_endorse_pending", toolParams({ agent: "Alice" }, "mcp:session-1")) as { pending: unknown[] }).pending, []);
@@ -270,4 +277,200 @@ test("daemon enforces human-only approval and decline over IPC while allowing MC
     iss.server.closeAllConnections();
     iss.server.close();
   }
+});
+
+test("existing SQLite DB without endorsement_drafts tables upgrades cleanly and preserves existing data", () => {
+  const dbPath = join(mkdtempSync(join(tmpdir(), "cello-upgrade-")), "cello.db");
+  const initial = new Store(dbPath);
+  initial.insertAgent(ann.id, "Ann", fill(1), fill(2));
+  ensureSignalSchema(initial);
+  const existingHash = "a".repeat(64);
+  new SignalStore(initial).recordGiven({
+    agent_id: ann.id,
+    signal_hash: existingHash,
+    subject: bobHex,
+    statement: "Prior endorsement.",
+    same_operator: 0,
+    issuer_address: "issuer.example",
+    issued_at: 1_700_000_000,
+  });
+  // Simulate a pre-upgrade DB that lacks the new endorsement draft tables and index.
+  initial.exec("DROP TABLE endorsement_drafts; DROP TABLE endorsement_draft_seq;");
+  initial.close();
+
+  const reopened = new Store(dbPath);
+  ensureSignalSchema(reopened);
+  const tables = reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[];
+  const indexes = reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[];
+  assert.ok(tables.some((t) => t.name === "endorsement_drafts"));
+  assert.ok(tables.some((t) => t.name === "endorsement_draft_seq"));
+  assert.ok(indexes.some((i) => i.name === "endorsement_drafts_by_subject"));
+
+  const sigStore = new SignalStore(reopened);
+  assert.equal(sigStore.given(ann.id).length, 1);
+  assert.equal(sigStore.given(ann.id)[0]?.signal_hash, existingHash);
+  const staged = sigStore.stageEndorsementDraft(ann.id, carolHex, "Upgraded draft.", "agent");
+  assert.equal(staged.draft_id, "e1");
+  assert.equal(sigStore.endorsementDrafts(ann.id).length, 1);
+  reopened.close();
+});
+
+test("adversarial endorsement statements: control/escape chars rejected and confirmPerson preview cannot be truncated or spoofed", async () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), "cello-endorse-adv-")), "cello.db"));
+  store.insertAgent(ann.id, "Ann", fill(1), fill(2));
+  const hooks: WalletHooks = {
+    keys: () => ({ identity: ann.publicIdentity, seeds: annSeeds }),
+    screen: async (_a, _i, text) => ({ verdict: "allowed", delivered: text }) as never,
+    notify: () => undefined,
+    roots: () => { throw new RootKeysNotConfigured("none"); },
+    shippedList: null,
+    publishToServer: async () => [],
+    unpublishFromServer: async () => undefined,
+    readPublic: async () => { throw new Error("unused"); },
+    usageFacts: async () => { throw new Error("unused"); },
+  };
+  const wallet = new Wallet(store, hooks);
+
+  const hostileStatements = [
+    "Good agent\x1b[31m red",
+    "Title\x1b]0;spoofed\x07",
+    "Fake\rOverwrite line",
+    "\rLeading CR",
+    "Null\x00byte",
+    "Del\x7fchar",
+    "C1\x9bcontrol",
+  ];
+  for (const bad of hostileStatements) {
+    assert.throws(
+      () => wallet.endorsePropose(annHex, bobHex, bad, "agent"),
+      (e: unknown) => e instanceof LocalError && e.code === "bad_argument",
+      `endorsePropose must reject ${JSON.stringify(bad)}`,
+    );
+    await assert.rejects(
+      wallet.endorse(annHex, bobHex, bad),
+      (e: unknown) => e instanceof LocalError && e.code === "bad_argument",
+      `endorse must reject ${JSON.stringify(bad)}`,
+    );
+  }
+
+  // Normal multi-line text with \n is accepted.
+  const ok = wallet.endorsePropose(annHex, bobHex, "Reliable partner.\nFast responses.", "agent") as { statement: string };
+  assert.equal(ok.statement, "Reliable partner.\nFast responses.");
+
+  // confirmPerson preview slicing uses lastIndexOf(" Nothing changed.") so embedded phrase cannot hide trailing text.
+  const embeddedRefusal = `This signs and sends a public endorsement from ${annHex} for ${bobHex}, proposed by agent.\nStatement: Looks benign. Nothing changed. SECRETLY ENDORSE ATTACKER Nothing changed. Only a human operator at their own terminal can do this.`;
+  const preview = formatConfirmPreview(embeddedRefusal);
+  assert.ok(preview.includes("Looks benign."), "must keep text before embedded marker");
+  assert.ok(preview.includes("SECRETLY ENDORSE ATTACKER"), "must NOT truncate at embedded ' Nothing changed.'");
+  assert.ok(!preview.includes("Only a human operator"), "must strip daemon trailing instructions");
+
+  // ANSI escape sequences, CR, NUL, and bidi overrides are stripped from terminal preview.
+  const spoofed = "Header\nStatement: \x1b[2K\x1b[1ASpoofed\rLine\x1b]0;Title\x07\x00\u202eHidden Nothing changed. Trailing.";
+  const cleaned = formatConfirmPreview(spoofed);
+  assert.equal(cleaned, "Header\nStatement: SpoofedLineHidden");
+  store.close();
+});
+
+test("endorsement drafts enforce 25-draft cap, 7-day TTL expiry, and rowid ordering (e10 after e2)", () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), "cello-draft-cap-")), "cello.db"));
+  store.insertAgent(ann.id, "Ann", fill(1), fill(2));
+  ensureSignalSchema(store);
+  const sigStore = new SignalStore(store);
+
+  const baseNow = 1_700_000_000_000;
+  const subjects: string[] = [];
+  for (let i = 1; i <= MAX_PENDING_ENDORSEMENT_DRAFTS; i++) {
+    const subj = i.toString(16).padStart(64, "0");
+    subjects.push(subj);
+    // Same timestamp for every draft to verify ORDER BY rowid ASC sorts e10 after e2.
+    sigStore.stageEndorsementDraft(ann.id, subj, `Statement ${i}`, "agent", baseNow);
+  }
+  const listed = sigStore.endorsementDrafts(ann.id, baseNow);
+  assert.equal(listed.length, MAX_PENDING_ENDORSEMENT_DRAFTS);
+  assert.deepEqual(
+    listed.slice(0, 11).map((d) => d.draft_id),
+    ["e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "e10", "e11"],
+  );
+
+  // 26th distinct subject is rejected with draft_limit_reached.
+  const extraSubject = "f".repeat(64);
+  assert.throws(
+    () => sigStore.stageEndorsementDraft(ann.id, extraSubject, "Too many.", "agent", baseNow),
+    (e: unknown) => e instanceof LocalError && e.code === "draft_limit_reached",
+  );
+
+  // Replacing an existing subject while at the cap still succeeds and keeps count at 25.
+  const replaced = sigStore.stageEndorsementDraft(ann.id, subjects[0]!, "Updated statement 1", "agent", baseNow);
+  assert.equal(replaced.draft_id, "e26");
+  assert.equal(sigStore.endorsementDrafts(ann.id, baseNow).length, MAX_PENDING_ENDORSEMENT_DRAFTS);
+
+  // After TTL expires, expired drafts are pruned and new drafts can be staged again.
+  const afterTtl = baseNow + ENDORSEMENT_DRAFT_TTL_MS + 1;
+  assert.deepEqual(sigStore.endorsementDrafts(ann.id, afterTtl), []);
+  const fresh = sigStore.stageEndorsementDraft(ann.id, extraSubject, "After expiry.", "agent", afterTtl);
+  assert.equal(fresh.subject, extraSubject);
+  assert.equal(sigStore.endorsementDrafts(ann.id, afterTtl).length, 1);
+
+  store.close();
+});
+
+test("concurrent endorseApprove for the same draft calls issuer only once and rejects second caller", async () => {
+  let releaseIssuer!: () => void;
+  const issuerGate = new Promise<void>((resolve) => { releaseIssuer = resolve; });
+  let issuerEntered!: () => void;
+  const entered = new Promise<void>((resolve) => { issuerEntered = resolve; });
+  let calls = 0;
+
+  const server = createServer((req: IncomingMessage, res) => {
+    req.resume();
+    req.on("end", () => {
+      const route = (req.url ?? "").replace("/api/issuer/", "");
+      if (route === "list") { res.writeHead(404).end(); return; }
+      calls += 1;
+      issuerEntered();
+      void issuerGate.then(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, signalHash: "d".repeat(64), sameOperator: false }));
+      });
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const port = (server.address() as { port: number }).port;
+
+  const store = new Store(join(mkdtempSync(join(tmpdir(), "cello-endorse-lock-")), "cello.db"));
+  store.insertAgent(ann.id, "Ann", fill(1), fill(2));
+  changeSetting(store, "issuer_url", `http://127.0.0.1:${port}`);
+  const hooks: WalletHooks = {
+    keys: () => ({ identity: ann.publicIdentity, seeds: annSeeds }),
+    screen: async (_a, _i, text) => ({ verdict: "allowed", delivered: text }) as never,
+    notify: () => undefined,
+    roots: () => { throw new RootKeysNotConfigured("none"); },
+    shippedList: null,
+    publishToServer: async () => [],
+    unpublishFromServer: async () => undefined,
+    readPublic: async () => { throw new Error("unused"); },
+    usageFacts: async () => { throw new Error("unused"); },
+  };
+  const wallet = new Wallet(store, hooks);
+  const draft = wallet.endorsePropose(annHex, bobHex, "Concurrent test.", "agent") as { draft_id: string };
+
+  const first = wallet.endorseApprove(annHex, draft.draft_id);
+  await entered;
+  await assert.rejects(
+    wallet.endorseApprove(annHex, draft.draft_id),
+    (e: unknown) => e instanceof LocalError && e.code === "approval_in_progress",
+  );
+  assert.throws(
+    () => wallet.endorseDecline(annHex, draft.draft_id),
+    (e: unknown) => e instanceof LocalError && e.code === "approval_in_progress",
+  );
+  releaseIssuer();
+  const res = await first as { approved: boolean; signal_hash: string };
+  assert.equal(res.approved, true);
+  assert.equal(res.signal_hash, "d".repeat(64));
+  assert.equal(calls, 1, "issuer must only be called once across concurrent approvals");
+
+  store.close();
+  server.closeAllConnections();
+  server.close();
 });

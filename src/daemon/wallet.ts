@@ -7,6 +7,7 @@ import { type TrustSignalEnvelope, checkSignal, issuerKeys, readSignedSignal } f
 import type { InboundVerdict } from "../screener/inbound.ts";
 import { NO_EXPIRY_NOTE, unknownIssuerNote } from "../guidance.ts";
 import { hostedPortalUrl, isHostedMode } from "../hosted.ts";
+import { hasControlCharacters } from "../terminal-preview.ts";
 import { LocalError } from "./errors.ts";
 import { BadIssuerUrl, IssuerClient, IssuerRefused, IssuerUnreachable, type AgentKeys } from "./issuer-client.ts";
 import { logEvent } from "./log.ts";
@@ -153,6 +154,7 @@ export class Wallet {
   readonly #lastRenewal = new Map<string, number>();
   readonly #renewFailureTold = new Set<string>();
   readonly #warned = new Set<string>();
+  readonly #approvingDrafts = new Set<string>();
 
   constructor(store: Store, hooks: WalletHooks) {
     this.#store = store;
@@ -814,6 +816,9 @@ export class Wallet {
     const subject = subjectHex.toLowerCase();
     if (!HEX64.test(subject)) throw new LocalError("bad_argument", "Name the agent to endorse by its agent_id, 64 hex characters.");
     if (subject === agentHex) throw new LocalError("self_endorsement", "An agent can't endorse itself. Nothing was issued.");
+    if (hasControlCharacters(statement)) {
+      throw new LocalError("bad_argument", "A statement must not contain control or escape characters.");
+    }
     const words = statement.trim();
     if (words.length === 0) throw new LocalError("bad_argument", "Say what you vouch for, in your own words.");
     if (words.length > MAX_STATEMENT) throw new LocalError("bad_argument", `A statement is at most ${MAX_STATEMENT} characters, and this one is ${words.length}.`);
@@ -865,15 +870,28 @@ export class Wallet {
 
   // The caller has already had a human operator confirm this. Signs and submits the draft, then removes it.
   async endorseApprove(agentHex: string, draftId: string): Promise<unknown> {
+    const lockKey = `${agentHex}:${draftId}`;
+    if (this.#approvingDrafts.has(lockKey)) {
+      throw new LocalError("approval_in_progress", `Endorsement draft ${draftId} is already being approved.`);
+    }
     const draft = this.endorseDraft(agentHex, draftId);
-    const issued = await this.endorse(agentHex, draft.subject, draft.statement) as Record<string, unknown>;
-    this.#signals.deleteEndorsementDraft(fromHex(agentHex), draft.draft_id);
-    logEvent("signal.endorsement.approved", { agent: agentHex, draft_id: draft.draft_id, subject: draft.subject });
-    return { approved: true, draft_id: draft.draft_id, ...issued };
+    this.#approvingDrafts.add(lockKey);
+    try {
+      const issued = await this.endorse(agentHex, draft.subject, draft.statement) as Record<string, unknown>;
+      this.#signals.deleteEndorsementDraft(fromHex(agentHex), draft.draft_id);
+      logEvent("signal.endorsement.approved", { agent: agentHex, draft_id: draft.draft_id, subject: draft.subject });
+      return { approved: true, draft_id: draft.draft_id, ...issued };
+    } finally {
+      this.#approvingDrafts.delete(lockKey);
+    }
   }
 
   // Removes a staged outgoing endorsement draft without signing or contacting the issuer.
   endorseDecline(agentHex: string, draftId: string): unknown {
+    const lockKey = `${agentHex}:${draftId}`;
+    if (this.#approvingDrafts.has(lockKey)) {
+      throw new LocalError("approval_in_progress", `Endorsement draft ${draftId} is currently being approved.`);
+    }
     const draft = this.endorseDraft(agentHex, draftId);
     this.#signals.deleteEndorsementDraft(fromHex(agentHex), draft.draft_id);
     logEvent("signal.endorsement.declined", { agent: agentHex, draft_id: draft.draft_id, subject: draft.subject });
@@ -955,7 +973,12 @@ export class Wallet {
     const row = this.#find(agentHex, prefix);
     this.#signals.trust(row.issuer_address, row.issuer_pubkey);
     logEvent("signal.issuer.trusted", { agent: agentHex, issuer: row.issuer_address });
-    this.#hooks.notify(fromHex(agentHex), `A human operator at this machine's terminal added ${plainName(row.issuer_address)} to the trusted list, so its signals now count as verified here. If that wasn't you, take it off with issuer-untrust: anyone can, an agent included.`);
+    this.#hooks.notify(
+      fromHex(agentHex),
+      isHostedMode()
+        ? `Your human operator added ${plainName(row.issuer_address)} to the trusted list, so its signals now count as verified here. If that wasn't you, take it off with cello_issuer_untrust or in the Trust Portal at ${hostedPortalUrl()}.`
+        : `A human operator at this machine's terminal added ${plainName(row.issuer_address)} to the trusted list, so its signals now count as verified here. If that wasn't you, take it off with issuer-untrust: anyone can, an agent included.`,
+    );
     return { trusted: plainName(row.issuer_address), issuer_pubkey: row.issuer_pubkey };
   }
 

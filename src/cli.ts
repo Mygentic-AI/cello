@@ -12,6 +12,7 @@ import { hostedPortalUrl, isHostedMode } from "./hosted.ts";
 import { DaemonGone, DaemonRefused, IpcClient } from "./ipc/client.ts";
 import { DEFAULT_WAIT_SECONDS, type Kind, OPERATIONS, type Operation, type Param, onHelpPage } from "./ipc/operations.ts";
 import { exportTranscript, runLocal } from "./local-operations.ts";
+import { formatConfirmPreview, sanitizeTerminalText } from "./terminal-preview.ts";
 import { type MacAppEnv, addNotifier, macAppEnv } from "./mac-app.ts";
 import { daemonUnit, installBridge } from "./hermes-bridge.ts";
 import { SETUP_HELP, setup } from "./setup.ts";
@@ -472,9 +473,13 @@ async function confirmPerson(refusal: string): Promise<void> {
   const refuse = (error: string, message: string): never => fail(`${JSON.stringify({ error, message })}\n`, EXIT_REFUSED);
   if (!process.stdin.isTTY || !process.stdout.isTTY) refuse("person_required", refusal);
   // A shell that names itself as a caller is an agent's, by the rule in the help.
-  if (process.env["CELLO_CALLER"]) refuse("person_required", `${refusal} This shell has CELLO_CALLER set, so it's an agent's shell. Run this in a terminal of your own.`);
+  if (process.env["CELLO_CALLER"]) {
+    refuse("person_required", isHostedMode()
+      ? `${refusal} This shell has CELLO_CALLER set, so it's an agent's shell.`
+      : `${refusal} This shell has CELLO_CALLER set, so it's an agent's shell. Run this in a terminal of your own.`);
+  }
   const code = randomBytes(3).toString("hex");
-  process.stdout.write(`\n${refusal.split(" Nothing changed.")[0] as string}\n\n`);
+  process.stdout.write(`\n${formatConfirmPreview(refusal)}\n\n`);
   const answer = await askTerminal(`To go ahead, type ${code}: `);
   if (answer !== code) refuse("not_confirmed", "That wasn't the code. Nothing changed.");
 }
@@ -617,9 +622,13 @@ async function confirmAtTerminal(what: string): Promise<void> {
     ? `This needs your human operator to approve it in the Trust Portal at ${hostedPortalUrl()}. Nothing changed.`
     : "This needs a human operator at their own terminal, on this machine. Nothing changed.";
   if (!process.stdin.isTTY || !process.stdout.isTTY) refuse("person_required", refusal);
-  if (process.env["CELLO_CALLER"]) refuse("person_required", `${refusal} This shell has CELLO_CALLER set, so it's an agent's shell. Run this in a terminal of your own.`);
+  if (process.env["CELLO_CALLER"]) {
+    refuse("person_required", isHostedMode()
+      ? `${refusal} This shell has CELLO_CALLER set, so it's an agent's shell.`
+      : `${refusal} This shell has CELLO_CALLER set, so it's an agent's shell. Run this in a terminal of your own.`);
+  }
   const code = randomBytes(3).toString("hex");
-  process.stdout.write(`\n${what}\n\n`);
+  process.stdout.write(`\n${sanitizeTerminalText(what)}\n\n`);
   const answer = await askTerminal(`To go ahead, type ${code}: `);
   if (answer !== code) refuse("not_confirmed", "That wasn't the code. Nothing changed.");
 }

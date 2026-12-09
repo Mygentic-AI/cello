@@ -3,8 +3,12 @@
 // `type` and `payload` stay opaque here: a type this client has never seen stores and reads like a known one.
 import { toHex } from "../protocol/encode.ts";
 import type { SignedSignal } from "../protocol/signal.ts";
+import { LocalError } from "./errors.ts";
 import { logEvent } from "./log.ts";
 import type { Store } from "./store.ts";
+
+export const MAX_PENDING_ENDORSEMENT_DRAFTS = 25;
+export const ENDORSEMENT_DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 // withdrawn: an endorsement its author took back, or one the issuer no longer holds as current. It's never shown again.
 export type SignalStatus = "active" | "superseded" | "withdrawn";
@@ -136,6 +140,7 @@ CREATE TABLE IF NOT EXISTS endorsement_drafts (
   created_at  INTEGER NOT NULL,
   PRIMARY KEY (agent_id, draft_id)
 );
+CREATE INDEX IF NOT EXISTS endorsement_drafts_by_subject ON endorsement_drafts(agent_id, subject);
 CREATE TABLE IF NOT EXISTS endorsement_draft_seq (
   agent_id BLOB PRIMARY KEY REFERENCES agents(agent_id),
   last     INTEGER NOT NULL
@@ -292,9 +297,37 @@ export class SignalStore {
     this.#db.run("DELETE FROM trusted_issuers WHERE issuer_address = ? AND issuer_pubkey = ?", [issuerAddress, issuerPubkey]);
   }
 
+  #expireEndorsementDrafts(agentId: Uint8Array, now: number): void {
+    const cutoff = now - ENDORSEMENT_DRAFT_TTL_MS;
+    const old = this.#db.all(
+      "SELECT draft_id FROM endorsement_drafts WHERE agent_id = ? AND created_at < ?",
+      [agentId, cutoff],
+    ) as { draft_id: string }[];
+    if (old.length === 0) return;
+    this.#db.run("DELETE FROM endorsement_drafts WHERE agent_id = ? AND created_at < ?", [agentId, cutoff]);
+    for (const row of old) logEvent("signal.endorsement.draft_expired", { agent: toHex(agentId), draft_id: row.draft_id });
+  }
+
   // Stage an unsigned outgoing endorsement draft for human approval. A new draft for the same subject replaces an older one.
   stageEndorsementDraft(agentId: Uint8Array, subject: string, statement: string, proposedBy: "agent" | "operator", now = Date.now()): EndorsementDraftRow {
     return this.#db.transaction(() => {
+      this.#expireEndorsementDrafts(agentId, now);
+      const replacing = this.#db.get(
+        "SELECT 1 AS x FROM endorsement_drafts WHERE agent_id = ? AND subject = ?",
+        [agentId, subject],
+      ) !== undefined;
+      if (!replacing) {
+        const count = (this.#db.get(
+          "SELECT count(*) AS c FROM endorsement_drafts WHERE agent_id = ?",
+          [agentId],
+        ) as { c: number }).c;
+        if (count >= MAX_PENDING_ENDORSEMENT_DRAFTS) {
+          throw new LocalError(
+            "draft_limit_reached",
+            `This agent already has ${MAX_PENDING_ENDORSEMENT_DRAFTS} pending endorsement drafts. Approve or decline an existing draft before proposing a new one.`,
+          );
+        }
+      }
       this.#db.run(
         "INSERT INTO endorsement_draft_seq (agent_id, last) VALUES (?, 1) ON CONFLICT (agent_id) DO UPDATE SET last = last + 1",
         [agentId],
@@ -310,14 +343,16 @@ export class SignalStore {
     });
   }
 
-  endorsementDrafts(agentId: Uint8Array): EndorsementDraftRow[] {
+  endorsementDrafts(agentId: Uint8Array, now = Date.now()): EndorsementDraftRow[] {
+    this.#expireEndorsementDrafts(agentId, now);
     return this.#db.all(
-      "SELECT agent_id, draft_id, subject, statement, proposed_by, created_at FROM endorsement_drafts WHERE agent_id = ? ORDER BY created_at, draft_id",
+      "SELECT agent_id, draft_id, subject, statement, proposed_by, created_at FROM endorsement_drafts WHERE agent_id = ? ORDER BY rowid ASC",
       [agentId],
     ) as EndorsementDraftRow[];
   }
 
-  getEndorsementDraft(agentId: Uint8Array, draftId: string): EndorsementDraftRow | undefined {
+  getEndorsementDraft(agentId: Uint8Array, draftId: string, now = Date.now()): EndorsementDraftRow | undefined {
+    this.#expireEndorsementDrafts(agentId, now);
     return this.#db.get(
       "SELECT agent_id, draft_id, subject, statement, proposed_by, created_at FROM endorsement_drafts WHERE agent_id = ? AND draft_id = ?",
       [agentId, draftId],

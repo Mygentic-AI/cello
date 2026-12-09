@@ -90,7 +90,14 @@ export class Governance {
     const confirmed = params["person_confirmed"] === true;
     this.guards.record(agentId, key, from, to, direction, confirmed);
     logEvent("governance.changed", { agent: toHex(agentId), key, from, to, direction, confirmed });
-    if (direction === "loosen") this.#hooks.notify(agentId, `${key} changed from ${JSON.stringify(from)} to ${JSON.stringify(to)}, by a human operator at this machine's terminal. If that wasn't you, run: ${undo}`);
+    if (direction === "loosen") {
+      this.#hooks.notify(
+        agentId,
+        isHostedMode()
+          ? `${key} changed from ${JSON.stringify(from)} to ${JSON.stringify(to)}, by your human operator. If that wasn't you, review it in the Trust Portal at ${hostedPortalUrl()}.`
+          : `${key} changed from ${JSON.stringify(from)} to ${JSON.stringify(to)}, by a human operator at this machine's terminal. If that wasn't you, run: ${undo}`,
+      );
+    }
   }
 
   // ---- The gate. Runs before any key material exists, and asks nobody: a call either fits what the owner set or it's refused. ----
@@ -435,7 +442,14 @@ export class Governance {
     if (plan.direction === "loosen") requirePerson(params, `This loosens the guard ${key}, to ${JSON.stringify(plan.value)}, for ${agentHex}.`, command);
     this.guards.apply(agentId, plan, params["person_confirmed"] === true);
     logEvent("guard.changed", { agent: agentHex, key, direction: plan.direction, confirmed: params["person_confirmed"] === true });
-    if (plan.direction === "loosen") this.#hooks.notify(agentId, `The guard ${key} changed to ${JSON.stringify(plan.value)}, by a human operator at this machine's terminal. If that wasn't you, a human operator can change it back with config-set.`);
+    if (plan.direction === "loosen") {
+      this.#hooks.notify(
+        agentId,
+        isHostedMode()
+          ? `The guard ${key} changed to ${JSON.stringify(plan.value)}, by your human operator. If that wasn't you, change it back in the Trust Portal at ${hostedPortalUrl()}.`
+          : `The guard ${key} changed to ${JSON.stringify(plan.value)}, by a human operator at this machine's terminal. If that wasn't you, a human operator can change it back with config-set.`,
+      );
+    }
     return { key, value: plan.value, was: plan.was, direction: plan.direction };
   }
 
@@ -504,7 +518,12 @@ export class Governance {
     logEvent("screening.rule_changed", { agent: agentHex, scope, subject, from: before, to: level });
     const flags = scope === "tier" ? `--tier ${subject}` : subject;
     const whose = scope === "tier" ? `the ${subject} tier` : subject;
-    this.#hooks.notify(agentId, `The screening rule for messages from ${whose} changed from ${before} to ${level}, by a human operator at this machine's terminal. If that wasn't you, run: cello screening ${flags} --level full --agent ${agentHex}`);
+    this.#hooks.notify(
+      agentId,
+      isHostedMode()
+        ? `The screening rule for messages from ${whose} changed from ${before} to ${level}, by your human operator. If that wasn't you, reset it in the Trust Portal at ${hostedPortalUrl()}.`
+        : `The screening rule for messages from ${whose} changed from ${before} to ${level}, by a human operator at this machine's terminal. If that wasn't you, run: cello screening ${flags} --level full --agent ${agentHex}`,
+    );
     return { agent_id: agentHex, ...named, level, was: before };
   }
 

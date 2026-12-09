@@ -2,6 +2,8 @@
 import { doorbellWarning } from "./doorbell-warning.ts";
 import { inboxReminder } from "./inbox-reminder.ts";
 import { hostedPortalUrl, isHostedMode } from "../hosted.ts";
+import { verifyTranscript } from "../local-operations.ts";
+import { verifySeal } from "../verify-seal.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { HELLO_METHOD, daemonProof, ipcHandshakeRequired, newIpcKey } from "../ipc/handshake.ts";
@@ -450,13 +452,12 @@ async function handle(socket: Socket | undefined, method: string, params: Record
     case "signals_endorse_decline": {
       const agent = named(params);
       const draftId = text(params, "draft_id");
-      if (params["caller"] !== "cli") {
-        requirePersonFor(
-          params,
-          `Declining endorsement draft ${draftId} for ${agent} needs a human operator.`,
-          `cello signals endorse-decline ${shellQuoted(draftId)} --agent ${agent}`,
-        );
-      }
+      const draft = engine.wallet.endorseDraft(agent, draftId);
+      requirePersonFor(
+        params,
+        `This declines endorsement draft ${draftId} from ${agent} for ${draft.subject}, proposed by ${draft.proposed_by}.\nStatement: ${draft.statement}`,
+        `cello signals endorse-decline ${shellQuoted(draftId)} --agent ${agent}`,
+      );
       return engine.wallet.endorseDecline(agent, draftId);
     }
     case "signals_endorsements":
@@ -591,12 +592,33 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       return engine.seals(engine.resolveAgent(text(params, "agent")), params["session_id"] === undefined ? undefined : text(params, "session_id"));
     case "export_seal":
       return engine.exportSeal(engine.resolveAgent(text(params, "agent")), text(params, "seal_id"));
-    case "export_transcript":
-      return engine.exportTranscript(engine.resolveAgent(text(params, "agent")), text(params, "session_id"), {
+    case "export_transcript": {
+      const hasOut = params["out"] !== undefined;
+      const inline = params["inline"];
+      if (hasOut && isHostedMode()) {
+        throw new LocalError("bad_argument", "Writing to a file path with out is not available in hosted mode. Use inline: true (or omit out) to return the transcript JSON directly.");
+      }
+      if (hasOut && inline === true) {
+        throw new LocalError("bad_argument", "Give either out or inline, not both.");
+      }
+      if (isHostedMode() && inline === false) {
+        throw new LocalError("bad_argument", "Writing to a file path is not available in hosted mode. Use inline: true (or omit inline) to return the transcript JSON directly.");
+      }
+      const built = await engine.exportTranscript(engine.resolveAgent(text(params, "agent")), text(params, "session_id"), {
         reveal: params["reveal"] === undefined ? undefined : text(params, "reveal"),
         all: params["all"] === true,
         sealId: params["seal_id"] === undefined ? undefined : text(params, "seal_id"),
-      });
+      }) as { file: unknown; summary: Record<string, unknown> };
+      const wantsInline = inline === true || (inline !== false && !hasOut && isHostedMode());
+      if (wantsInline) {
+        return { ...built.summary, inline: true, transcript: built.file };
+      }
+      return built;
+    }
+    case "verify_seal":
+      return verifySeal(params, { allowFile: false });
+    case "verify_transcript":
+      return verifyTranscript(params, { allowFile: false });
     // Only a person at a terminal, through the command line, which confirms first. These have no tools.
     case "suspend":
       requirePerson(params);

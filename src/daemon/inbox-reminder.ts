@@ -24,9 +24,10 @@ export function inboxReminder(summary: InboxUnreadSummary, params: Record<string
   if (summary.messages <= 0 || summary.conversations <= 0) return undefined;
   const msgWord = summary.messages === 1 ? "message" : "messages";
   const convWord = summary.conversations === 1 ? "conversation" : "conversations";
+  const pronoun = summary.messages === 1 ? "it" : "them";
   const action = isMcpCaller(params)
-    ? "Call cello_inbox to check them."
-    : "Run `cello inbox` to check them.";
+    ? `Call cello_inbox to check ${pronoun}.`
+    : `Run \`cello inbox\` to check ${pronoun}.`;
   return {
     inbox_unread: {
       messages: summary.messages,

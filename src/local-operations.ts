@@ -5,12 +5,12 @@ import { type ConnectedServer, ServerLink, ServerRefused, ServerUnreachable } fr
 import { isHostedMode } from "./hosted.ts";
 import { DaemonRefused } from "./ipc/client.ts";
 import { checkTranscript } from "./protocol/transcript.ts";
-import { readFileToCheck, verifySeal } from "./verify-seal.ts";
+import { type ReadFileOptions, readFileToCheck, verifySeal } from "./verify-seal.ts";
 
 const PUBLISH_WAIT_MS = 20_000;
 
-async function verifyTranscript(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const input = readFileToCheck(params);
+export async function verifyTranscript(params: Record<string, unknown>, options?: ReadFileOptions): Promise<Record<string, unknown>> {
+  const input = readFileToCheck(params, options);
   if (input.refused) return input.refused;
   const check = await checkTranscript(input.raw, input.sealKeyId);
   return check.ok ? { ok: true, ...check.report } : { ok: false, fault: check.fault, message: check.message };
@@ -57,13 +57,20 @@ export function runLocal(method: string, params: Record<string, unknown>): Promi
 export async function exportTranscript(params: Record<string, unknown>, call: (fields: Record<string, unknown>) => Promise<unknown>): Promise<unknown> {
   const { out, inline, ...fields } = params;
   const hasOut = out !== undefined;
+  if (hasOut && isHostedMode()) {
+    throw new DaemonRefused("bad_argument", "Writing to a file path with out is not available in hosted mode. Use inline: true (or omit out) to return the transcript JSON directly.");
+  }
   if (hasOut && inline === true) {
     throw new DaemonRefused("bad_argument", "Give either out or inline, not both.");
   }
-  const wantsInline = inline === true || (!hasOut && isHostedMode());
+  const wantsInline = inline === true || (inline !== false && !hasOut && isHostedMode());
   if (wantsInline) {
-    const built = await call(fields) as { file: unknown; summary: Record<string, unknown> };
+    const built = await call(fields) as { file?: unknown; summary?: Record<string, unknown>; inline?: boolean; transcript?: unknown };
+    if (built.inline === true && "transcript" in built) return built;
     return { ...built.summary, inline: true, transcript: built.file };
+  }
+  if (isHostedMode()) {
+    throw new DaemonRefused("bad_argument", "Writing to a file path is not available in hosted mode. Set inline: true (or omit inline) to return the transcript JSON directly.");
   }
   if (!hasOut) {
     throw new DaemonRefused("bad_out_path", "Give out (an absolute path) or set inline: true to return the transcript JSON directly.");

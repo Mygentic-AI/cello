@@ -39,7 +39,7 @@ export class OutboundRateLimiter {
         guidance:
           `Outbound rate limit reached for this agent (${this.#config.maxPerWindow} messages per ` +
           `${Math.round(this.#config.windowMs / 1000)}s). This message was not sent. ` +
-          `WHAT YOU CAN DO NOW: wait about ${Math.ceil(retryAfterMs / 1000)}s and retry — the window ` +
+          `WHAT YOU CAN DO NOW: wait about ${Math.ceil(retryAfterMs / 1000)}s and retry; the window ` +
           `slides as older messages age out, so this clears itself.\n` +
           (isHostedMode()
             ? `To allow more, your human operator can raise rate_max_per_window in the Trust Portal at ${hostedPortalUrl()}.`

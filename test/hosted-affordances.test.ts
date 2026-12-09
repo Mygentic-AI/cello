@@ -64,6 +64,28 @@ test("isHostedMode and hostedPortalUrl read strictly from env with safe defaults
     assert.equal(isHostedMode(), true);
     assert.equal(hostedPortalUrl(), "https://portal.example.org/trust");
   });
+  withEnv({ CELLO_HOSTED: "1", CELLO_PORTAL_URL: "http://localhost:3000/" }, () => {
+    assert.equal(hostedPortalUrl(), "http://localhost:3000");
+  });
+  withEnv({ CELLO_HOSTED: "1", CELLO_PORTAL_URL: "http://127.0.0.1:8080/portal/" }, () => {
+    assert.equal(hostedPortalUrl(), "http://127.0.0.1:8080/portal");
+  });
+  // Invalid, unsafe, or non-HTTPS non-localhost URLs fall back to DEFAULT_PORTAL_URL.
+  for (const invalid of [
+    "javascript:alert(1)",
+    "http://evil.com",
+    "http://localhost.evil.com",
+    "https://user:pass@trust.celloprotocol.com",
+    "https://user@trust.celloprotocol.com",
+    "https://trust.celloprotocol.com\nEvil",
+    "https://trust.celloprotocol.com\r\nInjected",
+    "ftp://trust.celloprotocol.com",
+    "not a url",
+  ]) {
+    withEnv({ CELLO_HOSTED: "1", CELLO_PORTAL_URL: invalid }, () => {
+      assert.equal(hostedPortalUrl(), DEFAULT_PORTAL_URL, `expected fallback for ${JSON.stringify(invalid)}`);
+    });
+  }
 });
 
 test("requirePerson points to Trust Portal when hosted, local CLI when local, and still allows confirmed CLI", () => {
@@ -146,6 +168,11 @@ test("governance refusals, policy proposals, pending hints, and knocks adapt to 
     const knocks = gov.knocks(agent.id, agentHex) as { let_through: string }[];
     assert.match(knocks[0]?.let_through ?? "", /https:\/\/trust\.custom\.test/);
     assert.doesNotMatch(knocks[0]?.let_through ?? "", /cello contact-set-tier/);
+
+    // Operator notification on setScreening references Trust Portal rather than local terminal.
+    gov.setScreening(agent.id, agentHex, { sender: peerHex, level: "deterministic", caller: "cli", person_confirmed: true });
+    assert.match(notes.at(-1) ?? "", /https:\/\/trust\.custom\.test/);
+    assert.doesNotMatch(notes.at(-1) ?? "", /at this machine's terminal/);
   });
 
   store.close();
@@ -231,6 +258,12 @@ test("wallet pending endorsements and rate limiter guidance adapt to CELLO_HOSTE
     assert.equal(limited.limited, true);
     assert.match(limited.guidance ?? "", /https:\/\/portal\.hosted\.test/);
     assert.doesNotMatch(limited.guidance ?? "", /cello config-set/);
+    assert.doesNotMatch(limited.guidance ?? "", /\u2014/);
+
+    // Operator notification on trustIssuer references Trust Portal rather than local terminal.
+    wallet.trustIssuer(annHex, hash);
+    assert.match(notes.at(-1) ?? "", /https:\/\/portal\.hosted\.test/);
+    assert.doesNotMatch(notes.at(-1) ?? "", /at this machine's terminal/);
   });
 
   store.close();
@@ -238,7 +271,9 @@ test("wallet pending endorsements and rate limiter guidance adapt to CELLO_HOSTE
   server.close();
 });
 
-test("cli confirmPerson preserves exact trailing confirmation prompt format for hosted container driver", () => {
+test("cli confirmPerson preserves exact trailing confirmation prompt format and omits local terminal hint when hosted", () => {
   const cliSource = readFileSync(fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "utf8");
   assert.match(cliSource, /askTerminal\(`To go ahead, type \$\{code\}: `\)/);
+  assert.match(cliSource, /formatConfirmPreview\(refusal\)/);
+  assert.match(cliSource, /isHostedMode\(\)\s*\?\s*`\$\{refusal\} This shell has CELLO_CALLER set, so it's an agent's shell\.`/);
 });
