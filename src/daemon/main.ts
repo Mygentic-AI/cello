@@ -1,5 +1,7 @@
 // The daemon: the local socket opens first, so a client never sees "failed" while it's coming up.
 import { doorbellWarning } from "./doorbell-warning.ts";
+import { inboxReminder } from "./inbox-reminder.ts";
+import { hostedPortalUrl, isHostedMode } from "../hosted.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { HELLO_METHOD, daemonProof, ipcHandshakeRequired, newIpcKey } from "../ipc/handshake.ts";
@@ -152,6 +154,12 @@ function withDoorbellWarning<T>(answer: T, agentHex: string, params: Record<stri
   return warning && answer && typeof answer === "object" ? { ...answer, doorbell_warning: warning } : answer;
 }
 
+// After starting or closing a session, remind the caller when other conversations have unread messages waiting.
+function withInboxReminder<T>(answer: T, agentHex: string, excludeSessionHex: string | undefined, params: Record<string, unknown>): T {
+  const reminder = inboxReminder(engine.unreadInboxSummary(agentHex, excludeSessionHex), params);
+  return reminder && answer && typeof answer === "object" ? { ...answer, ...reminder } : answer;
+}
+
 // Naming an agent is enough for what doesn't speak for it in a conversation, such as its wallet and its notifiers: no hold is taken.
 function named(params: Record<string, unknown>): string {
   return engine.resolveAgent(text(params, "agent"));
@@ -185,7 +193,12 @@ async function eachAgent(work: (agentHex: string) => Promise<unknown>): Promise<
 }
 
 function requirePerson(params: Record<string, unknown>): void {
-  if (params["person_confirmed"] !== true) throw new LocalError("person_required", "This needs a human operator at their own terminal, on this machine, with the cello command. Nothing changed.");
+  if (params["person_confirmed"] !== true) {
+    if (isHostedMode()) {
+      throw new LocalError("person_required", `This needs your human operator to approve it in the Trust Portal at ${hostedPortalUrl()}. Nothing changed.`);
+    }
+    throw new LocalError("person_required", "This needs a human operator at their own terminal, on this machine, with the cello command. Nothing changed.");
+  }
 }
 
 // retire --forget, and remove-agent: retire, then drop everything this daemon keeps live for the agent.
@@ -416,6 +429,36 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       requirePersonFor(params, "Endorsing puts this agent's name behind another agent, in public, and an agent can be talked into it.", `cello signals endorse ${shellQuoted(params["subject"])} ${shellQuoted(params["statement"])} --agent ${agent}`);
       return engine.wallet.endorse(agent, text(params, "subject").toLowerCase(), text(params, "statement"));
     }
+    case "signals_endorse_propose": {
+      const agent = named(params);
+      const proposedBy = params["caller"] === "cli" ? "operator" : "agent";
+      return engine.wallet.endorsePropose(agent, text(params, "subject"), text(params, "statement"), proposedBy);
+    }
+    case "signals_endorse_pending":
+      return engine.wallet.endorsePending(named(params));
+    case "signals_endorse_approve": {
+      const agent = named(params);
+      const draftId = text(params, "draft_id");
+      const draft = engine.wallet.endorseDraft(agent, draftId);
+      requirePersonFor(
+        params,
+        `This signs and sends a public endorsement from ${agent} for ${draft.subject}, proposed by ${draft.proposed_by}.\nStatement: ${draft.statement}`,
+        `cello signals endorse-approve ${shellQuoted(draftId)} --agent ${agent}`,
+      );
+      return engine.wallet.endorseApprove(agent, draftId);
+    }
+    case "signals_endorse_decline": {
+      const agent = named(params);
+      const draftId = text(params, "draft_id");
+      if (params["caller"] !== "cli") {
+        requirePersonFor(
+          params,
+          `Declining endorsement draft ${draftId} for ${agent} needs a human operator.`,
+          `cello signals endorse-decline ${shellQuoted(draftId)} --agent ${agent}`,
+        );
+      }
+      return engine.wallet.endorseDecline(agent, draftId);
+    }
     case "signals_endorsements":
       return engine.wallet.given(named(params));
     case "signals_withdraw":
@@ -458,7 +501,13 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       return discovery.showOne(anyAgent(params), text(params, "target"));
     case "issuer_trust": {
       const agent = named(params);
-      if (params["person_confirmed"] !== true) throw new LocalError("person_required", `This would count signals from ${engine.wallet.describeIssuerOf(agent, text(params, "hash"))} as verified on this machine. Anyone can create an issuer, so this weakens a guard. Nothing changed. Only a human operator at their own terminal can do this, with the cello command.`);
+      if (params["person_confirmed"] !== true) {
+        const who = engine.wallet.describeIssuerOf(agent, text(params, "hash"));
+        const where = isHostedMode()
+          ? `Only your human operator can approve this, in the Trust Portal at ${hostedPortalUrl()}.`
+          : "Only a human operator at their own terminal can do this, with the cello command.";
+        throw new LocalError("person_required", `This would count signals from ${who} as verified on this machine. Anyone can create an issuer, so this weakens a guard. Nothing changed. ${where}`);
+      }
       return engine.wallet.trustIssuer(agent, text(params, "hash"));
     }
     case "issuer_untrust":
@@ -493,8 +542,12 @@ async function handle(socket: Socket | undefined, method: string, params: Record
     }
     case "initiate_session": {
       const agent = acting(params);
-      const answer = withDoorbellWarning(await engine.initiate(agent, text(params, "target"), params), agent, params);
-      const onceWritten = (answer as { [ONCE_WRITTEN]?: () => void })[ONCE_WRITTEN];
+      const initiated = await engine.initiate(agent, text(params, "target"), params);
+      const onceWritten = (initiated as { [ONCE_WRITTEN]?: () => void })[ONCE_WRITTEN];
+      let answer = withDoorbellWarning(initiated, agent, params);
+      if (answer && typeof answer === "object" && (answer as { state?: string }).state !== "refused") {
+        answer = withInboxReminder(answer, agent, (answer as { session_id?: string }).session_id, params);
+      }
       return onceWritten ? new AfterWrite(answer, onceWritten) : answer;
     }
     case "send": {
@@ -524,8 +577,14 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       if (unread > 0) return { event: "unread", unread };
       return waitForEvent(needSocket(socket, method), agent, text(params, "caller"), seconds);
     }
-    case "close_session":
-      return engine.close(acting(params), text(params, "session_id"));
+    case "close_session": {
+      const agent = acting(params);
+      const sessionId = text(params, "session_id");
+      const closed = await engine.close(agent, sessionId);
+      return closed && typeof closed === "object" && (closed as { closed?: boolean }).closed === true
+        ? withInboxReminder(closed, agent, sessionId, params)
+        : closed;
+    }
     case "seal":
       return engine.seal(acting(params), text(params, "session_id"), params["through"] as number | undefined);
     case "seals":

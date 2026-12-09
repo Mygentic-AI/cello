@@ -2,6 +2,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { type ConnectedServer, ServerLink, ServerRefused, ServerUnreachable } from "./daemon/link.ts";
+import { isHostedMode } from "./hosted.ts";
 import { DaemonRefused } from "./ipc/client.ts";
 import { checkTranscript } from "./protocol/transcript.ts";
 import { readFileToCheck, verifySeal } from "./verify-seal.ts";
@@ -50,10 +51,23 @@ export function runLocal(method: string, params: Record<string, unknown>): Promi
   throw new Error(`no local operation named ${method}`);
 }
 
-// The daemon builds the file and the caller writes it, so a tool's answer never carries the plaintext into a model's context.
+// The daemon builds the file and the caller writes it, so a tool's answer never carries the plaintext into a model's context
+// unless inline mode is requested (or running hosted without an output path).
 // A tool has no folder anyone can rely on, so out must already be absolute by the time it's here.
 export async function exportTranscript(params: Record<string, unknown>, call: (fields: Record<string, unknown>) => Promise<unknown>): Promise<unknown> {
-  const { out, ...fields } = params;
+  const { out, inline, ...fields } = params;
+  const hasOut = out !== undefined;
+  if (hasOut && inline === true) {
+    throw new DaemonRefused("bad_argument", "Give either out or inline, not both.");
+  }
+  const wantsInline = inline === true || (!hasOut && isHostedMode());
+  if (wantsInline) {
+    const built = await call(fields) as { file: unknown; summary: Record<string, unknown> };
+    return { ...built.summary, inline: true, transcript: built.file };
+  }
+  if (!hasOut) {
+    throw new DaemonRefused("bad_out_path", "Give out (an absolute path) or set inline: true to return the transcript JSON directly.");
+  }
   if (typeof out !== "string" || !isAbsolute(out)) throw new DaemonRefused("bad_out_path", `out must be an absolute path, and it was ${JSON.stringify(out)}`);
   const built = await call(fields) as { file: unknown; summary: Record<string, unknown> };
   try {

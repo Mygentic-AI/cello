@@ -5,6 +5,7 @@
 // A note with a check_by time rings once when the time passes, and never again for that time. Nothing else here treats
 // a note as overdue: one with no check_by is never chased for being old.
 import { randomBytes } from "node:crypto";
+import { hostedPortalUrl, isHostedMode } from "../hosted.ts";
 import { LocalError } from "./errors.ts";
 import { logEvent } from "./log.ts";
 import type { NoteQueries, QueryRow } from "./note-query.ts";
@@ -242,7 +243,10 @@ export class Notes {
     if (writerHex === ownerHex) return;
     const allowed = this.#reach.setting(bytesOf(writerHex), "notes.write");
     if (allowed === "all" || listOf(allowed).includes(ownerHex)) return;
-    throw new LocalError("not_allowed_to_write", `${this.#host.agentName(writerHex)} may write only ${allowed === "own" ? "its own notes" : "its own notes and those of the agents its setting names"}, so nothing changed for ${this.#host.agentName(ownerHex)}. The setting is notes.write, and widening it needs a human operator at their own terminal: cello settings-set notes.write ${[...(allowed === "own" ? [] : listOf(allowed)), ownerHex].join(",")} --agent ${writerHex}`);
+    const how = isHostedMode()
+      ? `widening it needs your human operator in the Trust Portal at ${hostedPortalUrl()}.`
+      : `widening it needs a human operator at their own terminal: cello settings-set notes.write ${[...(allowed === "own" ? [] : listOf(allowed)), ownerHex].join(",")} --agent ${writerHex}`;
+    throw new LocalError("not_allowed_to_write", `${this.#host.agentName(writerHex)} may write only ${allowed === "own" ? "its own notes" : "its own notes and those of the agents its setting names"}, so nothing changed for ${this.#host.agentName(ownerHex)}. The setting is notes.write, and ${how}`);
   }
 
   // The fields this call gives, each checked. Anything not named is left out, so a change touches only what it names.
@@ -371,7 +375,10 @@ export class Notes {
     if (!this.#host.agents().includes(ownerHex)) throw new LocalError("unknown_agent", `There's no agent ${ownerHex} on this daemon, so it has no notes to read. agents lists the ones here.`);
     if (this.readableBy(readerHex).includes(ownerHex)) return;
     const allowed = this.#reach.setting(bytesOf(readerHex), "notes.read");
-    throw new LocalError("not_allowed_to_read", `${this.#host.agentName(readerHex)} may read only ${allowed === "own" ? "its own notes" : "its own notes and those of the agents its setting names"}, so nothing of ${this.#host.agentName(ownerHex)}'s was read. The setting is notes.read, and widening it needs a human operator at their own terminal: cello settings-set notes.read ${[...(allowed === "own" ? [] : listOf(allowed)), ownerHex].join(",")} --agent ${readerHex}`);
+    const how = isHostedMode()
+      ? `widening it needs your human operator in the Trust Portal at ${hostedPortalUrl()}.`
+      : `widening it needs a human operator at their own terminal: cello settings-set notes.read ${[...(allowed === "own" ? [] : listOf(allowed)), ownerHex].join(",")} --agent ${readerHex}`;
+    throw new LocalError("not_allowed_to_read", `${this.#host.agentName(readerHex)} may read only ${allowed === "own" ? "its own notes" : "its own notes and those of the agents its setting names"}, so nothing of ${this.#host.agentName(ownerHex)}'s was read. The setting is notes.read, and ${how}`);
   }
 
   get(readerHex: string, ownerHex: string, noteId: unknown, history: boolean): unknown {

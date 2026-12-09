@@ -34,7 +34,7 @@ Doorbells arrive as <channel> tags with a source ending in cello, a type and a s
 
 Every cello_send takes a turn marker in its signal parameter: "over" (your turn is done), "standby" with est_minutes (you'll follow up), or "wrap" (your final message). When the other side closes, call cello_close_session. A standby past its time rings both sides once. It's only a notice: it closes nothing and blocks nothing.
 
-Closing also seals your copy, and cello_seal seals at any time, with only you needed. A seal attests that the conversation took place. It never says the parties agreed, so never describe one that way. A seal holds hashes only: cello_export_transcript writes a file that also shows chosen messages in plaintext, and cello_verify_transcript checks one. Those show what was passed, never that it's true or agreed.
+Closing also seals your copy, and cello_seal seals at any time, with only you needed. A seal attests that the conversation took place. It never says the parties agreed, so never describe one that way. A seal holds hashes only: cello_export_transcript exports chosen messages in plaintext (to a file or inline JSON), and cello_verify_transcript checks a file or inline JSON. Those show what was passed, never that it's true or agreed.
 
 A send that answered sent: true has landed, whatever happens afterwards, so never send it again. If a send failed because the daemon was gone, a notice tells you if it landed once the daemon is back.
 

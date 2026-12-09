@@ -1,6 +1,7 @@
 // The owner's node: keys, conversations and recovery. Durable state decides everything.
 // After any restart, the same catch-up path runs: resend what's pending, then read from position.
 import { createHash, randomBytes } from "node:crypto";
+import { hostedPortalUrl, isHostedMode } from "../hosted.ts";
 import { openSessionContent, sealSessionContent } from "../protocol/aead.ts";
 import { ChainVerifier, type ChainFault, type WitnessedEntry, provesTwoAcks, verifyTranscript, witnessed } from "../protocol/chain.ts";
 import { ZERO_HASH, equalBytes, toHex } from "../protocol/encode.ts";
@@ -2696,7 +2697,10 @@ export class Engine {
     const used = await this.wallet.inviteUse(agent.hex, code, agent.name, (inviterHex) => {
       // Checked between the issuer naming the agent and recording the use, so a blocked inviter is never told of a use.
       if (this.governance.contacts.tierOf(agent.signer.id, new Uint8Array(Buffer.from(inviterHex, "hex"))) === TIER.BLOCKED) {
-        throw new LocalError("blocked", "This agent has blocked the agent behind that code. Lifting a block needs a human operator: cello contact-set-tier.");
+        const how = isHostedMode()
+          ? `Lifting a block needs your human operator in the Trust Portal at ${hostedPortalUrl()}.`
+          : "Lifting a block needs a human operator: cello contact-set-tier.";
+        throw new LocalError("blocked", `This agent has blocked the agent behind that code. ${how}`);
       }
     });
     this.governance.contactAdd(agent.signer.id, agent.hex, { contact: used.agentId });
@@ -3142,6 +3146,23 @@ export class Engine {
     });
     const operatorReplies = this.#operator.unread(agent.signer.id).length;
     return { waiting, notices: this.#store.notices(agent.signer.id).length, ...(operatorReplies > 0 ? { operator_replies: operatorReplies } : {}), refused_callers: this.governance.knocks(agent.signer.id, agent.hex) };
+  }
+
+  // Counts unread messages across waiting conversations, optionally excluding one session (such as one just started or closed).
+  unreadInboxSummary(agentHex: string, excludeSessionHex?: string): { messages: number; conversations: number } {
+    const agent = this.#requireAgent(agentHex);
+    const exclude = excludeSessionHex?.toLowerCase();
+    let messages = 0;
+    let conversations = 0;
+    for (const s of this.#store.sessionsOf(agent.signer.id)) {
+      if (exclude !== undefined && toHex(s.session_id) === exclude) continue;
+      const unread = this.#store.unreadCount(agent.signer.id, s.session_id, s.read_position);
+      if (unread > 0) {
+        messages += unread;
+        conversations += 1;
+      }
+    }
+    return { messages, conversations };
   }
 
   // Everything this agent holds of a conversation, its own messages included, in the order the server set.

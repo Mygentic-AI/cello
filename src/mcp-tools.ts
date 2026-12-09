@@ -39,7 +39,7 @@ export function inputSchema(op: Operation): Record<string, z.ZodType> {
 
 // The caller comes from the route and never from the arguments. A tool can never say a person agreed: only the command line asks one.
 export function toolParams(args: Record<string, unknown>, caller: string): Record<string, unknown> {
-  const params: Record<string, unknown> = { ...args, caller };
+  const params: Record<string, unknown> = { ...args, caller, caller_surface: "mcp" };
   delete params["person_confirmed"];
   return params;
 }

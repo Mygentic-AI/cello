@@ -1,3 +1,5 @@
+import { hostedPortalUrl, isHostedMode } from "../hosted.ts";
+
 export interface RateLimitConfig {
   maxPerWindow: number;
   windowMs: number;
@@ -39,7 +41,9 @@ export class OutboundRateLimiter {
           `${Math.round(this.#config.windowMs / 1000)}s). This message was not sent. ` +
           `WHAT YOU CAN DO NOW: wait about ${Math.ceil(retryAfterMs / 1000)}s and retry — the window ` +
           `slides as older messages age out, so this clears itself.\n` +
-          "To allow more, a human operator runs: cello config-set rate_max_per_window <higher number>",
+          (isHostedMode()
+            ? `To allow more, your human operator can raise rate_max_per_window in the Trust Portal at ${hostedPortalUrl()}.`
+            : "To allow more, a human operator runs: cello config-set rate_max_per_window <higher number>"),
         retryAfterMs,
       };
     }

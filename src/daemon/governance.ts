@@ -1,6 +1,7 @@
 // What a person decides about their agent: contacts, tiers, limits, guards, policies and screening rules.
 // Each change is judged here by which way it goes, whoever asked. Loosening needs a person at a terminal, and it's logged,
 // and the agent gets a notice. Nothing here reaches the server.
+import { hostedPortalUrl, isHostedMode } from "../hosted.ts";
 import { toHex } from "../protocol/encode.ts";
 import { Contacts, type ContactRow } from "./contacts.ts";
 import { LocalError, requirePerson } from "./errors.ts";
@@ -116,8 +117,21 @@ export class Governance {
   noteRefusal(agentId: Uint8Array, agentHex: string, callerHex: string, code: RefusalCode): void {
     const told = this.reach.addRefusal(agentId, fromHex(callerHex), code, code !== "not_accepting", this.reach.number(agentId, "limits.cap_alarm_minutes") * 60_000);
     logEvent("session.refused", { agent: agentHex, caller: callerHex, reason: code });
-    if (told && code === "signals_required") this.#hooks.notify(agentId, `${callerHex} tried to start a conversation and didn't show the signals your inbound rule asks for. See the rule with: cello signal-rules --agent ${agentHex}. To let it through anyway, a human operator can add it as a contact: cello contact-set-tier ${callerHex} --tier whitelisted --agent ${agentHex}`);
-    else if (told) this.#hooks.notify(agentId, `${callerHex} tried to start a conversation and was over a limit (${code}). To give it more room, a human operator runs: cello contact-set-tier ${callerHex} --tier whitelisted --agent ${agentHex}`);
+    if (told && code === "signals_required") {
+      this.#hooks.notify(
+        agentId,
+        isHostedMode()
+          ? `${callerHex} tried to start a conversation and didn't show the signals your inbound rule asks for. To let it through anyway, your human operator can update its contact tier in the Trust Portal at ${hostedPortalUrl()}.`
+          : `${callerHex} tried to start a conversation and didn't show the signals your inbound rule asks for. See the rule with: cello signal-rules --agent ${agentHex}. To let it through anyway, a human operator can add it as a contact: cello contact-set-tier ${callerHex} --tier whitelisted --agent ${agentHex}`,
+      );
+    } else if (told) {
+      this.#hooks.notify(
+        agentId,
+        isHostedMode()
+          ? `${callerHex} tried to start a conversation and was over a limit (${code}). To give it more room, your human operator can update its contact tier in the Trust Portal at ${hostedPortalUrl()}.`
+          : `${callerHex} tried to start a conversation and was over a limit (${code}). To give it more room, a human operator runs: cello contact-set-tier ${callerHex} --tier whitelisted --agent ${agentHex}`,
+      );
+    }
   }
 
   knocks(agentId: Uint8Array, agentHex: string): unknown[] {
@@ -127,7 +141,9 @@ export class Governance {
       last_at: new Date(row.last_refused_at).toISOString(),
       times: row.times,
       reason: row.last_reason,
-      let_through: `cello contact-set-tier ${toHex(row.contact_id)} --tier known --agent ${agentHex}`,
+      let_through: isHostedMode()
+        ? `Approve in the Trust Portal at ${hostedPortalUrl()}`
+        : `cello contact-set-tier ${toHex(row.contact_id)} --tier known --agent ${agentHex}`,
     }));
   }
 
@@ -350,7 +366,14 @@ export class Governance {
     if (!isAgentKey) {
       if (clear) throw new LocalError("bad_argument", "a daemon setting has no --clear: set the value you want");
       // Tuning, not a guard, so any shell of the owner's can do it. It just isn't an agent's tool.
-      if (params["caller"] !== "cli") throw new LocalError("person_required", `A daemon setting is changed from the owner's own shell. Nothing changed. Relay this to your operator: ${command}`);
+      if (params["caller"] !== "cli") {
+        throw new LocalError(
+          "person_required",
+          isHostedMode()
+            ? `A daemon setting can only be changed by your human operator in the Trust Portal at ${hostedPortalUrl()}. Nothing changed.`
+            : `A daemon setting is changed from the owner's own shell. Nothing changed. Relay this to your operator: ${command}`,
+        );
+      }
       try {
         changeSetting(this.#store, name, value as string);
       } catch (err: unknown) {
@@ -501,7 +524,13 @@ export class Governance {
   }
 
   policyPending(agentId: Uint8Array): unknown {
-    return { pending: this.#proposals.pending(agentId) };
+    const pending = this.#proposals.pending(agentId);
+    return {
+      pending,
+      ...(isHostedMode() && pending.length > 0
+        ? { next: `Ask your human operator to review and approve pending proposals in the Trust Portal at ${hostedPortalUrl()}.` }
+        : {}),
+    };
   }
 
   // Changes nothing: a person approves it, or it's dropped when its time runs out.
@@ -522,7 +551,10 @@ export class Governance {
       ...(clear ? {} : { value: none ? { mode: "none" as const } : { mode: "text" as const, text: text as string } }),
       ...(everyN === undefined ? {} : { everyN }),
     }, params["caller"] === "cli" ? "operator" : "agent"));
-    return { ...proposal, in_force: false, next: `Nothing has changed. A human operator approves it at their own terminal: cello policy-approve ${proposal.proposal_id} --agent ${agentHex}` };
+    const next = isHostedMode()
+      ? `Nothing has changed. Ask your human operator to review and approve proposal ${proposal.proposal_id} in the Trust Portal at ${hostedPortalUrl()}.`
+      : `Nothing has changed. A human operator approves it at their own terminal: cello policy-approve ${proposal.proposal_id} --agent ${agentHex}`;
+    return { ...proposal, in_force: false, next };
   }
 
   policyApprove(agentId: Uint8Array, agentHex: string, params: Params): unknown {

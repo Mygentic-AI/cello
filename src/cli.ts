@@ -8,6 +8,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, write
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { celloHome, holdsOldVersion, logPath, oldVersionMessage, socketPath } from "./daemon/paths.ts";
+import { hostedPortalUrl, isHostedMode } from "./hosted.ts";
 import { DaemonGone, DaemonRefused, IpcClient } from "./ipc/client.ts";
 import { DEFAULT_WAIT_SECONDS, type Kind, OPERATIONS, type Operation, type Param, onHelpPage } from "./ipc/operations.ts";
 import { exportTranscript, runLocal } from "./local-operations.ts";
@@ -146,7 +147,7 @@ const SECTIONS: readonly { group: string; intro: readonly string[]; rows: readon
     rows: [
       "signals-list", "signals-view", "signals-collect", "signals-request", "signals-enable", "signals-disable", "signals-publish", "signals-unpublish", "signals-lookup", "signals-presented",
       { text: "Endorsements:" },
-      "signals-endorse", "signals-endorsements", "signals-withdraw", "signals-accept", "signals-refuse",
+      "signals-endorse", "signals-endorse-propose", "signals-endorse-pending", "signals-endorse-approve", "signals-endorse-decline", "signals-endorsements", "signals-withdraw", "signals-accept", "signals-refuse",
       { text: "Rules for who you'll talk to:" },
       "signal-rules", "signal-rule-set", "signal-rule-clear",
       { text: "Issuers:" },
@@ -612,7 +613,9 @@ async function screenerCommand(args: string[]): Promise<void> {
 // A code shown only on the terminal, so an answer can't be prepared in advance. A shell naming itself as a caller is an agent's, by the rule in the help.
 async function confirmAtTerminal(what: string): Promise<void> {
   const refuse = (error: string, message: string): never => fail(`${JSON.stringify({ error, message })}\n`, EXIT_REFUSED);
-  const refusal = "This needs a human operator at their own terminal, on this machine. Nothing changed.";
+  const refusal = isHostedMode()
+    ? `This needs your human operator to approve it in the Trust Portal at ${hostedPortalUrl()}. Nothing changed.`
+    : "This needs a human operator at their own terminal, on this machine. Nothing changed.";
   if (!process.stdin.isTTY || !process.stdout.isTTY) refuse("person_required", refusal);
   if (process.env["CELLO_CALLER"]) refuse("person_required", `${refusal} This shell has CELLO_CALLER set, so it's an agent's shell. Run this in a terminal of your own.`);
   const code = randomBytes(3).toString("hex");
@@ -727,7 +730,7 @@ async function main(): Promise<void> {
   // A person reads the Mac app's install steps as they happen. Standard output stays the one JSON answer.
   const macEnv = (): MacAppEnv => macAppEnv(fileURLToPath(import.meta.url), celloHome(), (line) => process.stderr.write(`${line}\n`));
   const ask = (fields: Record<string, unknown>): Promise<unknown> => (op.method === "export_transcript"
-    ? exportTranscript({ ...fields, out: resolve(fields["out"] as string) }, (sent) => client.call(op.method, sent))
+    ? exportTranscript(fields["out"] !== undefined ? { ...fields, out: resolve(fields["out"] as string) } : fields, (sent) => client.call(op.method, sent))
     : op.method === "notifier_add"
       ? addNotifier(fields, (sent) => client.call(op.method, sent), macEnv)
       : client.call(op.method, fields, waited));

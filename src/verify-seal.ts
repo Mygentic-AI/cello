@@ -11,8 +11,20 @@ export type FileToCheck = { raw: unknown; sealKeyId: Uint8Array; refused?: undef
 
 export function readFileToCheck(params: Record<string, unknown>): FileToCheck {
   const file = params["file"];
+  const json = params["json"];
   const sealKey = params["seal_key"];
   if (typeof sealKey !== "string" || !/^[0-9a-fA-F]{64}$/.test(sealKey)) return { refused: refused("bad_seal_key", "seal_key must be the seal key's id, 64 hex characters") };
+  const hasFile = file !== undefined;
+  const hasJson = json !== undefined;
+  if (hasFile === hasJson) return { refused: refused("bad_argument", "Provide either file or json, not both and not neither.") };
+  if (hasJson) {
+    if (typeof json !== "string") return { refused: refused("unreadable_json", "json must be a JSON string") };
+    try {
+      return { raw: JSON.parse(json), sealKeyId: new Uint8Array(Buffer.from(sealKey, "hex")) };
+    } catch (err: unknown) {
+      return { refused: refused("unreadable_json", `json can't be parsed as JSON: ${err instanceof Error ? err.message : String(err)}`) };
+    }
+  }
   if (typeof file !== "string") return { refused: refused("unreadable_file", "file must be a path") };
   try {
     return { raw: JSON.parse(readFileSync(file, "utf8")), sealKeyId: new Uint8Array(Buffer.from(sealKey, "hex")) };

@@ -56,6 +56,15 @@ export interface WalletRow {
 
 export interface TrustedIssuerRow { issuer_address: string; issuer_pubkey: string; added_at: number }
 
+export interface EndorsementDraftRow {
+  agent_id: Uint8Array;
+  draft_id: string;
+  subject: string;
+  statement: string;
+  proposed_by: "agent" | "operator";
+  created_at: number;
+}
+
 // Before endorsements could be withdrawn, status allowed two values in a CHECK. SQLite can't change a CHECK, so the table is made
 // again with the same rows, in one transaction.
 function allowWithdrawn(db: Store): void {
@@ -116,6 +125,20 @@ CREATE TABLE IF NOT EXISTS endorsements_given (
   withdrawn_at   INTEGER,
   superseded_by  TEXT,
   PRIMARY KEY (agent_id, signal_hash)
+);
+-- Unsigned outgoing endorsement drafts staged for human operator approval. Never signed or sent until approved.
+CREATE TABLE IF NOT EXISTS endorsement_drafts (
+  agent_id    BLOB NOT NULL REFERENCES agents(agent_id),
+  draft_id    TEXT NOT NULL,
+  subject     TEXT NOT NULL,
+  statement   TEXT NOT NULL,
+  proposed_by TEXT NOT NULL CHECK (proposed_by IN ('agent', 'operator')),
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (agent_id, draft_id)
+);
+CREATE TABLE IF NOT EXISTS endorsement_draft_seq (
+  agent_id BLOB PRIMARY KEY REFERENCES agents(agent_id),
+  last     INTEGER NOT NULL
 );`);
 }
 
@@ -267,5 +290,44 @@ export class SignalStore {
 
   untrust(issuerAddress: string, issuerPubkey: string): void {
     this.#db.run("DELETE FROM trusted_issuers WHERE issuer_address = ? AND issuer_pubkey = ?", [issuerAddress, issuerPubkey]);
+  }
+
+  // Stage an unsigned outgoing endorsement draft for human approval. A new draft for the same subject replaces an older one.
+  stageEndorsementDraft(agentId: Uint8Array, subject: string, statement: string, proposedBy: "agent" | "operator", now = Date.now()): EndorsementDraftRow {
+    return this.#db.transaction(() => {
+      this.#db.run(
+        "INSERT INTO endorsement_draft_seq (agent_id, last) VALUES (?, 1) ON CONFLICT (agent_id) DO UPDATE SET last = last + 1",
+        [agentId],
+      );
+      const seq = this.#db.get("SELECT last FROM endorsement_draft_seq WHERE agent_id = ?", [agentId]) as { last: number };
+      const draftId = `e${seq.last}`;
+      this.#db.run("DELETE FROM endorsement_drafts WHERE agent_id = ? AND subject = ?", [agentId, subject]);
+      this.#db.run(
+        "INSERT INTO endorsement_drafts (agent_id, draft_id, subject, statement, proposed_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        [agentId, draftId, subject, statement, proposedBy, now],
+      );
+      return { agent_id: agentId, draft_id: draftId, subject, statement, proposed_by: proposedBy, created_at: now };
+    });
+  }
+
+  endorsementDrafts(agentId: Uint8Array): EndorsementDraftRow[] {
+    return this.#db.all(
+      "SELECT agent_id, draft_id, subject, statement, proposed_by, created_at FROM endorsement_drafts WHERE agent_id = ? ORDER BY created_at, draft_id",
+      [agentId],
+    ) as EndorsementDraftRow[];
+  }
+
+  getEndorsementDraft(agentId: Uint8Array, draftId: string): EndorsementDraftRow | undefined {
+    return this.#db.get(
+      "SELECT agent_id, draft_id, subject, statement, proposed_by, created_at FROM endorsement_drafts WHERE agent_id = ? AND draft_id = ?",
+      [agentId, draftId],
+    ) as EndorsementDraftRow | undefined;
+  }
+
+  deleteEndorsementDraft(agentId: Uint8Array, draftId: string): boolean {
+    const existing = this.getEndorsementDraft(agentId, draftId);
+    if (!existing) return false;
+    this.#db.run("DELETE FROM endorsement_drafts WHERE agent_id = ? AND draft_id = ?", [agentId, draftId]);
+    return true;
   }
 }
