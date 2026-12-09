@@ -77,6 +77,7 @@ import { validateMoniker } from "./who-label.ts";
 import { productionRootKeys } from "../protocol/issuer-roots.ts";
 import { SHIPPED_ISSUER_LIST } from "../shipped-issuer-list.ts";
 import { type Collected, HOW_TO_GET_A_CODE, Wallet } from "./wallet.ts";
+import { BadIssuerUrl, IssuerClient, IssuerRefused, IssuerUnreachable, parseIssuerUrl } from "./issuer-client.ts";
 import { EncryptionKeys, PresentedStore, ensurePresentedSchema } from "./presented.ts";
 import { MAX_PRESENTED_SIGNALS, PresentedTooMany, checkEncryptionKey, openFromKey, openUnderSession, sealToKey, sealUnderSession } from "../protocol/presented-signals.ts";
 import type { ChannelHost } from "./channels.ts";
@@ -87,10 +88,10 @@ import { type ConnectedServer, ServerLink, ServerRefused, ServerUnreachable } fr
 import { logEvent } from "./log.ts";
 import { OutboundRateLimiter } from "./rate-limit.ts";
 import { type LanguageGuard, type ModelFact, OutboundScreen, type ScreenJob, type ScreeningLevel, ScreeningQueue } from "./screening.ts";
-import { DEFAULT_SERVER_URL, type Settings, loadSettings } from "./settings.ts";
+import { currentText, DEFAULT_SERVER_URL, type Settings, loadSettings } from "./settings.ts";
 import { TIER, tierName } from "./tiers.ts";
 import { type Evaluation, type RuleDirection, evaluate, isNoRule } from "./signal-rules.ts";
-import type { AgentStatusRow, EntryRow, SessionRow, Store } from "./store.ts";
+import type { AgentStatusRow, EntryRow, OutboxRow, SessionRow, Store } from "./store.ts";
 import type { InboundVerdict } from "../screener/inbound.ts";
 import { compareTranscripts, type ChannelNoticeKind, LOST_MESSAGE_GUIDANCE, NO_SESSION_GUIDANCE, OTHER_AGENTS_SESSION_GUIDANCE, SEAL_NOTE, SESSION_CLOSED_GUIDANCE, SIGNAL_ERROR, TRUNCATED_SESSION_GUIDANCE, noAgentGuidance, refusedGuidance, sealMismatchMessage, sessionGuidance, tooLargeMessage, unreadWarning } from "../guidance.ts";
 
@@ -334,6 +335,7 @@ export class Engine {
   readonly #keys: EncryptionKeys;
   readonly #presented: PresentedStore;
   readonly #keyBusy = new Set<string>();
+  readonly #issuerOutboxBusy = new Set<string>();
   readonly #away: Away;
   readonly #operator: OperatorInbox;
   readonly reminders: Reminders;
@@ -453,6 +455,7 @@ export class Engine {
       this.#screening.add({ entryId: row.id, agentHex: toHex(row.agent_id), sessionHex: toHex(row.session_id), position: row.position as number, senderHex: toHex(row.sender), bytes: row.size, arrived: Date.now() });
     }
     this.#link.start();
+    await this.#backfillRetiredToIssuers();
     this.#retryOutbox();
     this.#home.longLink.start();
     for (const row of this.#away.unscreened()) this.#screenGreeting(row);
@@ -2017,12 +2020,90 @@ export class Engine {
     return [...new Set([this.#url, ...this.#store.sessionsOf(agent.signer.id).map((local) => this.#urlOf(local))])];
   }
 
+  #issuersOf(agentId: Uint8Array): string[] {
+    const urls = new Set<string>();
+    let configuredHost: string | undefined;
+    try {
+      const configured = parseIssuerUrl(currentText(this.#store, "issuer_url"));
+      urls.add(configured.origin);
+      configuredHost = configured.hostname;
+    } catch (err: unknown) {
+      if (!(err instanceof BadIssuerUrl)) throw err;
+    }
+    const walletRows = this.#store
+      .prepare("SELECT DISTINCT issuer_address FROM signal_wallet WHERE agent_id = ? AND issuer_kind = 'issuer'")
+      .all(agentId) as { issuer_address: string }[];
+    for (const { issuer_address } of walletRows) {
+      if (!issuer_address || issuer_address === configuredHost) continue;
+      if (issuer_address === "127.0.0.1" || issuer_address === "localhost" || issuer_address === "[::1]") continue;
+      try {
+        urls.add(parseIssuerUrl(`https://${issuer_address}`).origin);
+      } catch (err: unknown) {
+        if (!(err instanceof BadIssuerUrl)) throw err;
+      }
+    }
+    return [...urls];
+  }
+
+  async #backfillRetiredToIssuers(): Promise<void> {
+    if (this.#store.getConfig("issuer_retired_backfill_v1") === "1") return;
+    const retired = this.#store.retiredAgents();
+    const pending: { agentId: Uint8Array; url: string; statement: string }[] = [];
+    for (const row of retired) {
+      const issuers = this.#issuersOf(row.agent_id);
+      if (issuers.length === 0) continue;
+      const signer = await signerFromSeeds({ ed: row.ed_seed, pq: row.pq_seed });
+      const chosen: StatusReason =
+        row.reason === "compromise"
+          ? StatusReason.compromise
+          : row.reason === "lost_machine"
+            ? StatusReason.lost_machine
+            : StatusReason.owner_request;
+      const fields = { agentId: signer.id, status: AgentStatus.retired, reason: chosen, issuer: StatusIssuer.agent, issuerId: signer.id, issuedAt: Date.now() };
+      const encoded = JSON.stringify(signedStatusStatement.encode({ fields, signature: await signer.sign(STATUS_DOMAIN, statusStatementBytes(fields)) }));
+      for (const url of issuers) pending.push({ agentId: signer.id, url, statement: encoded });
+    }
+    this.#store.transaction(() => {
+      for (const item of pending) this.#store.addToOutbox(item.agentId, item.url, item.statement);
+      this.#store.setConfig("issuer_retired_backfill_v1", "1");
+    });
+  }
+
   #routeAt(url: string): Route {
     return url === this.#url ? this.#home : this.#visitRoute(url);
   }
 
   #retryOutbox(): void {
-    for (const url of new Set(this.#store.outbox().map((row) => row.server_url))) this.#flushOutbox(this.#routeAt(url));
+    for (const url of new Set(this.#store.outbox().map((row) => row.server_url))) {
+      if (url.startsWith("https://") || url.startsWith("http://")) this.#flushIssuerOutbox(url);
+      else this.#flushOutbox(this.#routeAt(url));
+    }
+  }
+
+  async #deliverIssuerRow(row: OutboxRow): Promise<void> {
+    const key = `${toHex(row.agent_id)}|${row.server_url}|${row.statement}`;
+    if (this.#issuerOutboxBusy.has(key)) return;
+    this.#issuerOutboxBusy.add(key);
+    try {
+      await new IssuerClient(row.server_url).reportStatus(JSON.parse(row.statement));
+      this.#store.removeFromOutbox(row);
+    } catch (err: unknown) {
+      if (err instanceof IssuerUnreachable) return;
+      try {
+        this.#store.removeFromOutbox(row);
+      } catch {
+        return;
+      }
+      logEvent("agent.status_refused", { agent: toHex(row.agent_id), server: row.server_url, code: err instanceof IssuerRefused ? err.reason : "failed" });
+    } finally {
+      this.#issuerOutboxBusy.delete(key);
+    }
+  }
+
+  #flushIssuerOutbox(url: string): void {
+    for (const row of this.#store.outbox(url)) {
+      this.#background("issuer status statement", this.#deliverIssuerRow(row));
+    }
   }
 
   // A statement carries its own authority, so it goes on any connection, and needs nothing proved first.
@@ -2046,17 +2127,23 @@ export class Engine {
     return route.link.ready;
   }
 
-  // Durable before anything goes out: this daemon stops at once, and the servers are told as soon as each can be reached.
+  // Durable before anything goes out: this daemon stops at once, and the servers and issuers are told as soon as each can be reached.
   async #stopOwn(agent: AgentContext, status: StatusName, reason: ReasonName): Promise<{ told: string[]; not_yet: string[] }> {
     const fields = { agentId: agent.signer.id, status: AgentStatus[status], reason: StatusReason[reason], issuer: StatusIssuer.agent, issuerId: agent.signer.id, issuedAt: Date.now() };
     const statement = signedStatusStatement.encode({ fields, signature: await agent.signer.sign(STATUS_DOMAIN, statusStatementBytes(fields)) });
+    const encoded = JSON.stringify(statement);
     const servers = this.#serversOf(agent);
+    const issuers = this.#issuersOf(agent.signer.id);
     this.#store.transaction(() => {
       this.#setStatus(agent, this.#url, status, reason, true);
-      for (const url of servers) this.#store.addToOutbox(agent.signer.id, url, JSON.stringify(statement));
+      for (const url of [...servers, ...issuers]) this.#store.addToOutbox(agent.signer.id, url, encoded);
     });
     logEvent("agent.status_signed", { agent: agent.hex, status, reason });
     this.#events.ring(agent.hex, { type: "agent_status", agent: agent.name });
+    const issuerDelivery = Promise.race([
+      Promise.all(issuers.map((url) => this.#deliverIssuerRow({ agent_id: agent.signer.id, server_url: url, statement: encoded }))),
+      new Promise<void>((resolve) => setTimeout(resolve, STATUS_TELL_MS)),
+    ]);
     const answers = await Promise.all(servers.map(async (url) => {
       const route = this.#routeAt(url);
       route.longProved.delete(agent.hex);
@@ -2070,6 +2157,7 @@ export class Engine {
       for (const row of this.#store.outbox(url)) if (equalBytes(row.agent_id, agent.signer.id)) this.#store.removeFromOutbox(row);
       return { url, told: true };
     }));
+    await issuerDelivery;
     return { told: answers.filter((a) => a.told).map((a) => a.url), not_yet: answers.filter((a) => !a.told).map((a) => a.url) };
   }
 

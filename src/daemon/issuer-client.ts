@@ -239,6 +239,42 @@ export class IssuerClient {
     }
   }
 
+  // Carries a signed status statement (retire or suspend) to the issuer so the trust site stays in step with the CLI.
+  async reportStatus(statement: unknown): Promise<void> {
+    let status: number;
+    let text: string;
+    try {
+      const response = await this.#fetch(new URL("/api/issuer/status", this.#base), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ statement }),
+        redirect: "error",
+        signal: AbortSignal.timeout(ISSUER_WAIT_MS),
+      });
+      status = response.status;
+      text = await response.text();
+    } catch (err: unknown) {
+      throw new IssuerUnreachable(`nothing answered at ${this.#base.origin}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (status >= 500 || status === 429) {
+      throw new IssuerUnreachable(`${this.#base.origin} answered with status ${status}`);
+    }
+    if (status === 404 && !text.trimStart().startsWith("{")) {
+      throw new IssuerRefused("status_not_offered", `The issuer at ${this.#base.origin} doesn't offer /api/issuer/status (404).`);
+    }
+    if (text.length > MAX_ANSWER_BYTES) throw new IssuerUnreachable(`the answer from ${this.#base.origin} is too large to be an issuer's`);
+    let answer: { ok?: unknown; reason?: unknown; guidance?: unknown };
+    try {
+      answer = JSON.parse(text) as typeof answer;
+    } catch {
+      throw new IssuerUnreachable(`${this.#base.origin} answered with status ${status}, and not as an issuer would`);
+    }
+    if (answer.ok !== true) {
+      if (typeof answer.reason !== "string") throw new IssuerUnreachable(`${this.#base.origin} answered with status ${status}, and not as an issuer would`);
+      throw new IssuerRefused(answer.reason, typeof answer.guidance === "string" ? answer.guidance : answer.reason);
+    }
+  }
+
   async #send(route: string, action: AgentRequestAction, agent: AgentKeys, extra: Pick<AgentRequestFields, "code" | "target" | "holder" | "holderSignal">, holderSeeds?: IdentitySeeds, beside: Record<string, unknown> = {}, withSignals = true): Promise<IssuerAnswer> {
     const answer = await this.#ask(route, action, agent, extra, holderSeeds, beside);
     if (!withSignals) return { signals: [] };
