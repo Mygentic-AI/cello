@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS standby_told (
 `;
 
 export interface AgentRow { agent_id: Uint8Array; name: string; ed_seed: Uint8Array; pq_seed: Uint8Array; registered: number; awaiting_signal: number }
+export interface RetiredAgentRow { agent_id: Uint8Array; ed_seed: Uint8Array; pq_seed: Uint8Array; reason: string }
 
 export interface EvidenceRow {
   agent_id: Uint8Array;
@@ -392,6 +393,17 @@ export class Store {
 
   agents(): AgentRow[] {
     return this.#prep("SELECT * FROM agents WHERE removed = 0 ORDER BY rowid").all([]) as unknown as AgentRow[];
+  }
+
+  retiredAgents(): RetiredAgentRow[] {
+    return this.#prep(
+      `SELECT a.agent_id, a.ed_seed, a.pq_seed,
+              COALESCE((SELECT s.reason FROM agent_status s WHERE s.agent_id = a.agent_id AND s.status = 'retired' LIMIT 1), 'owner_request') AS reason
+         FROM agents a
+        WHERE a.removed = 1
+           OR EXISTS (SELECT 1 FROM agent_status s WHERE s.agent_id = a.agent_id AND s.status = 'retired')
+        ORDER BY a.rowid`,
+    ).all([]) as unknown as RetiredAgentRow[];
   }
 
   insertSession(row: Pick<SessionRow, "agent_id" | "session_id" | "role" | "counterparty_id" | "counterparty_name" | "counterparty_keys" | "state" | "offer"> & SessionUpdate): void {
