@@ -11,7 +11,7 @@ import { hasControlCharacters } from "../terminal-preview.ts";
 import { LocalError } from "./errors.ts";
 import { BadIssuerUrl, IssuerClient, IssuerRefused, IssuerUnreachable, type AgentKeys } from "./issuer-client.ts";
 import { logEvent } from "./log.ts";
-import { type Expiring, expiryNotice, renewalPlan } from "./renewal.ts";
+import { type Expiring, HOSTED_USAGE_REFRESH_SECONDS, USAGE_REFRESH_SECONDS, expiryNotice, renewalPlan } from "./renewal.ts";
 import { currentSetting, currentText } from "./settings.ts";
 import { CONSENT_ACCEPTED, ENDORSEMENT, type EndorsementDraftRow, type GivenRow, SignalStore, type WalletRow, ensureSignalSchema, needsConsent } from "./signal-store.ts";
 import type { Store } from "./store.ts";
@@ -185,7 +185,8 @@ export class Wallet {
     if (now * 1000 - (this.#lastRenewal.get(agentHex) ?? 0) < RENEWAL_CHECK_MS) return;
     this.#lastRenewal.set(agentHex, now * 1000);
     const autoRenew = currentSetting(this.#store, "auto_renew_signals") === 1;
-    const before = renewalPlan(this.#signals.list(fromHex(agentHex)), now, autoRenew, this.#ourIssuer());
+    const usageRefreshSeconds = isHostedMode() ? HOSTED_USAGE_REFRESH_SECONDS : USAGE_REFRESH_SECONDS;
+    const before = renewalPlan(this.#signals.list(fromHex(agentHex)), now, autoRenew, this.#ourIssuer(), usageRefreshSeconds);
     if (before.requestUsage) {
       try {
         await this.requestUsage(agentHex);

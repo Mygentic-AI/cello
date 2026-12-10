@@ -10,7 +10,7 @@ import { toHex } from "../src/protocol/encode.ts";
 import { signerFromSeeds } from "../src/protocol/identity.ts";
 import { issuerPubkeyField, readSignedSignal, signSignal } from "../src/protocol/signal.ts";
 import { LocalError } from "../src/daemon/errors.ts";
-import { type RenewalRow, expiryNotice, renewalPlan } from "../src/daemon/renewal.ts";
+import { HOSTED_USAGE_REFRESH_SECONDS, type RenewalRow, USAGE_REFRESH_SECONDS, expiryNotice, renewalPlan } from "../src/daemon/renewal.ts";
 import { SignalStore } from "../src/daemon/signal-store.ts";
 import { Store } from "../src/daemon/store.ts";
 import { Wallet } from "../src/daemon/wallet.ts";
@@ -55,6 +55,18 @@ test("auto-renew never issues Usage to an agent that never asked for it, nor ren
   assert.equal(renewalPlan([row("email", 20 * DAY)], NOW, true, OURS).requestUsage, false);
   assert.equal(renewalPlan([], NOW, true, OURS).requestUsage, false);
   assert.equal(renewalPlan([row("usage", 20 * DAY, { issuer_address: "other.example" })], NOW, true, OURS).requestUsage, false);
+});
+
+test("hosted weekly Usage refresh cadence renews at 7 days, not 6 days, and stays off when autoRenew is false", () => {
+  assert.equal(USAGE_REFRESH_SECONDS, 30 * DAY);
+  assert.equal(HOSTED_USAGE_REFRESH_SECONDS, 7 * DAY);
+  assert.equal(renewalPlan([row("usage", 170 * DAY, { issued_at: NOW - 7 * DAY })], NOW, true, OURS, HOSTED_USAGE_REFRESH_SECONDS).requestUsage, true, "exactly 7 days old");
+  assert.equal(renewalPlan([row("usage", 170 * DAY, { issued_at: NOW - 8 * DAY })], NOW, true, OURS, HOSTED_USAGE_REFRESH_SECONDS).requestUsage, true, "older than 7 days");
+  assert.equal(renewalPlan([row("usage", 170 * DAY, { issued_at: NOW - 7 * DAY + 1 })], NOW, true, OURS, HOSTED_USAGE_REFRESH_SECONDS).requestUsage, false, "a second younger than 7 days");
+  assert.equal(renewalPlan([row("usage", 170 * DAY, { issued_at: NOW - 6 * DAY })], NOW, true, OURS, HOSTED_USAGE_REFRESH_SECONDS).requestUsage, false, "6 days old");
+  assert.equal(renewalPlan([row("usage", 170 * DAY, { issued_at: NOW - 7 * DAY })], NOW, false, OURS, HOSTED_USAGE_REFRESH_SECONDS).requestUsage, false, "autoRenew off at 7 days");
+  assert.equal(renewalPlan([row("usage", 10 * DAY, { issued_at: NOW - 7 * DAY })], NOW, false, OURS, HOSTED_USAGE_REFRESH_SECONDS).requestUsage, false, "autoRenew off when expiring");
+  assert.equal(renewalPlan([row("email", 170 * DAY, { issued_at: NOW - 7 * DAY })], NOW, true, OURS, HOSTED_USAGE_REFRESH_SECONDS).requestUsage, false, "no Usage signal");
 });
 
 // ---- Through the real wallet and database. ----
@@ -119,4 +131,34 @@ test("with auto-renew on, other expiring signals are never 'renewed': no request
   assert.equal(asked.usageFacts, 0);
   assert.equal(notes.length, 2);
   assert.ok(notes.every((n) => !/automatically/.test(n)));
+});
+
+test("wallet.renewal uses 7-day Usage refresh cadence when CELLO_HOSTED=1 and 30-day cadence locally", async () => {
+  const prevHosted = process.env["CELLO_HOSTED"];
+  try {
+    delete process.env["CELLO_HOSTED"];
+    const local7d = await walletWith([{ type: "usage", expiresIn: 170 * DAY, issuedAgo: 7 * DAY }], true);
+    await local7d.wallet.renewal(local7d.agentHex, local7d.now);
+    assert.equal(local7d.asked.usageFacts, 0, "local mode does not renew at 7 days");
+
+    const local30d = await walletWith([{ type: "usage", expiresIn: 170 * DAY, issuedAgo: 30 * DAY }], true);
+    await local30d.wallet.renewal(local30d.agentHex, local30d.now);
+    assert.equal(local30d.asked.usageFacts, 1, "local mode renews at 30 days");
+
+    process.env["CELLO_HOSTED"] = "1";
+    const hosted6d = await walletWith([{ type: "usage", expiresIn: 170 * DAY, issuedAgo: 6 * DAY }], true);
+    await hosted6d.wallet.renewal(hosted6d.agentHex, hosted6d.now);
+    assert.equal(hosted6d.asked.usageFacts, 0, "hosted mode does not renew at 6 days");
+
+    const hosted7d = await walletWith([{ type: "usage", expiresIn: 170 * DAY, issuedAgo: 7 * DAY }], true);
+    await hosted7d.wallet.renewal(hosted7d.agentHex, hosted7d.now);
+    assert.equal(hosted7d.asked.usageFacts, 1, "hosted mode renews at 7 days");
+
+    const hosted7dOff = await walletWith([{ type: "usage", expiresIn: 170 * DAY, issuedAgo: 7 * DAY }], false);
+    await hosted7dOff.wallet.renewal(hosted7dOff.agentHex, hosted7dOff.now);
+    assert.equal(hosted7dOff.asked.usageFacts, 0, "hosted mode respects auto_renew_signals=0");
+  } finally {
+    if (prevHosted === undefined) delete process.env["CELLO_HOSTED"];
+    else process.env["CELLO_HOSTED"] = prevHosted;
+  }
 });

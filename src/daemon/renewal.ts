@@ -3,8 +3,9 @@
 // them again on the trust site, so a collect would renew nothing. Pure, so the rules can be tested apart from the wallet.
 
 export const RENEW_WINDOW_SECONDS = 30 * 86_400;
-// With auto-renew on, Usage is refreshed this often, so the counts others see are never more than a month old.
+// With auto-renew on, Usage is refreshed this often, so the counts others see stay fresh (30 days locally, weekly when hosted).
 export const USAGE_REFRESH_SECONDS = 30 * 86_400;
+export const HOSTED_USAGE_REFRESH_SECONDS = 7 * 86_400;
 export const TRUST_SITE = "https://trust.celloprotocol.com";
 
 export interface RenewalRow {
@@ -39,7 +40,13 @@ export function howToRenew(type: string, issuerAddress: string, ourIssuer: strin
   return `Sign in at ${TRUST_SITE} to renew it, then run: cello signals collect`;
 }
 
-export function renewalPlan(rows: readonly RenewalRow[], now: number, autoRenew: boolean, ourIssuer: string): RenewalPlan {
+export function renewalPlan(
+  rows: readonly RenewalRow[],
+  now: number,
+  autoRenew: boolean,
+  ourIssuer: string,
+  usageRefreshSeconds = USAGE_REFRESH_SECONDS,
+): RenewalPlan {
   const current = rows.filter((r) => r.status === "active" && r.consent_state === "accepted" && r.expires_at !== null && r.expires_at > now);
   const expiring: Expiring[] = [];
   for (const r of current) {
@@ -50,7 +57,7 @@ export function renewalPlan(rows: readonly RenewalRow[], now: number, autoRenew:
   }
   // Renewing only renews: an agent that never asked for Usage isn't given it by this setting.
   const usage = current.filter((r) => isUsage(r.type) && r.issuer_address === ourIssuer);
-  const usageDue = usage.length > 0 && (expiring.some((e) => isUsage(e.type)) || Math.max(...usage.map((r) => r.issued_at)) <= now - USAGE_REFRESH_SECONDS);
+  const usageDue = usage.length > 0 && (expiring.some((e) => isUsage(e.type)) || Math.max(...usage.map((r) => r.issued_at)) <= now - usageRefreshSeconds);
   return { expiring, requestUsage: autoRenew && usageDue };
 }
 
