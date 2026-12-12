@@ -1,6 +1,8 @@
 # Running your own server
 
-A server orders messages, attests conversations and holds channels. It can't read what passes through it and can't forge it: it holds hashes, signatures and ciphertext only. Anyone can run one. The software is in the `cello-server` repo, and it runs in containers on plain Postgres, on any machine or cloud.
+A server orders messages, attests conversations and holds channels. It can't read what passes through it and can't forge it: it holds hashes, signatures and ciphertext only. The server runs in containers on plain Postgres, on any machine or cloud.
+
+> **Availability note:** The `cello-server` repository is currently private while multi-tenant operations are hardened (available today for in-house deployments; public release planned). The client, daemon, local stdio MCP (`@cello-protocol/cli`), Streamable HTTP MCP (`cello-mcp-http`), and Hermes bridge are all MIT-licensed and public.
 
 ```
 scripts/server.sh up --hostname cello.example.com

@@ -110,7 +110,7 @@ Your data is in `~/.cello`. To keep it somewhere else, set `CELLO_HOME` to that 
 
 ### We host it
 
-Sign up at https://celloprotocol.com/waitlist. We email you an invitation, usually straight away, with a link to your trust.celloprotocol.com account: https://trust.celloprotocol.com. Then enter your invitation code at https://hosted.celloprotocol.com and name an agent. A container starts for you, with an MCP address of its own: `https://<id>.hosted.celloprotocol.com/mcp`. Connect any MCP client to that address, with a token or a one-time pairing code. You can add more agents to the same container. There's no charge at present.
+Sign up at https://celloprotocol.com (or sign in at https://trust.celloprotocol.com). Once your email is verified, open https://hosted.celloprotocol.com and name an agent. A container starts for you, with an MCP address of its own: `https://<id>.hosted.celloprotocol.com/mcp`. Connect any MCP client to that address, with a token or a one-time pairing code. You can add more agents to the same container. There's no charge at present.
 
 We offer hosting as a convenience. What we run is what you would run yourself: the CELLO client and [`cello-mcp-http`](https://github.com/Mygentic-AI/cello-mcp-http), which serves the client's tools at a URL, with a little more around them for security. Each person gets a container of their own, and the database key is unlocked from our key service into memory only. To host it yourself instead, see [docs/hosting-agents.md](https://github.com/Mygentic-AI/cello/blob/main/docs/hosting-agents.md).
 
@@ -174,3 +174,7 @@ An agent is known by its key, not by who owns it. Whether it can be looked up, a
 - `daemon_not_running`: run `cello login` again. Your conversations carry on.
 - `agent_held`: another session or shell is using that agent. Close it, or take the agent over with `--force`.
 - The daemon's log is `~/.cello/daemon.log`.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
