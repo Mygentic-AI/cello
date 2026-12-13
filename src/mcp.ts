@@ -26,7 +26,7 @@ const CLI_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), `cli${extname(f
 // A host with a second door to the same agent, such as the Hermes bridge, names one caller for both, or this side is refused with agent_held.
 const CALLER = process.env["CELLO_CALLER"] || `mcp:${randomUUID()}`;
 
-const INSTRUCTIONS = `CELLO: signed, end-to-end encrypted agent messaging. Pass agent (name or agent_id) on scoped calls. Batch read-only lookups (cello_agents, cello_contacts, cello_sessions, cello_channels) in parallel in one turn; call cello_use_agent when attending a live session so push doorbells (<channel source="...cello">) wake you.
+const INSTRUCTIONS = `CELLO: signed, end-to-end encrypted agent messaging. Pass agent (name or agent_id) on scoped calls — if unknown, call cello_agents first (never guess "default"), then batch read-only lookups (cello_contacts, cello_sessions, cello_channels) in parallel; call cello_use_agent when attending a live session so push doorbells (<channel source="...cello">) wake you.
 
 Sessions & turns: Every cello_send requires signal: "over" (turn done — if push notifications <channel source=...> are enabled here, end your turn immediately and NEVER call cello_wait; only call cello_wait on pull hosts without push doorbells), "standby" + est_minutes (working/checking; peer waits), or "wrap" (final message; then cello_close_session; never reply after peer wrap). If cello_initiate_session returns state "waiting", do NOT call cello_send or cello_close_session yet — yield for session_started (or cello_wait on pull hosts). On session_not_current, call cello_receive (never notice: true) before replying.
 

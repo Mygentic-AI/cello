@@ -667,7 +667,7 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
     summary: "End your side of a conversation and have the server seal it. The other side can still write until it closes too.",
     scoped: true,
     acts: true,
-    description: "Close your side of a conversation, and have the server seal your record of it. The other side is told, and can still write until it closes too. The signed record stays on both machines. A conversation nobody has answered yet is withdrawn instead, with nothing to seal: the agent you asked is never shown it, even if their daemon comes back later.",
+    description: "Close your side of a conversation and seal your record of it (withdrawing an unanswered call if cancelled). Only close after sending or receiving signal 'wrap' (or after an unattended away greeting) — NEVER close right after sending signal 'over' or 'standby'.",
     params: [SESSION],
   },
   {
