@@ -11,5 +11,5 @@ export function doorbellWarning(listeners: Iterable<{ caller: string; onBell?: u
   const ringing = [...listeners].filter((listener) => !listener.onBell);
   if (ringing.some((listener) => listener.caller === caller)) return undefined;
   if (ringing.length > 0) return `Another session is set to be woken for ${agentName}, not this one, so replies will wake that session. To hear them here, take the agent with cello_use_agent and force.`;
-  return `This session isn't set to be woken for ${agentName}, so nothing will tell you when a reply comes. Take the agent with cello_use_agent.`;
+  return `This session isn't set to be woken for ${agentName}, so nothing will push a reply here. Take ${agentName} with cello_use_agent (if push doorbells work here), or wait with cello_wait.`;
 }

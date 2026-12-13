@@ -29,7 +29,7 @@ export function connectFailure(path: string, err: NodeJS.ErrnoException): Error 
   if (!err.code || NOT_RUNNING.has(err.code)) return new DaemonGone();
   const hint = err.code === "EPERM" || err.code === "EACCES"
     ? " This process isn't allowed to open it, which a sandbox can cause. Run cello outside the sandbox."
-    : " Try again in a moment.";
+    : " The local daemon is not running or unreachable; stop calling tools and ask your operator to run `cello login`.";
   return new DaemonRefused("daemon_unreachable", `the daemon at ${path} couldn't be reached (${err.code}).${hint}`);
 }
 

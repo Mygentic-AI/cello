@@ -13,30 +13,30 @@ export const NOTIFIER_TYPES = [
     name: "telegram",
     label: "Telegram",
     summary: "A Telegram chat with a bot your operator makes, so they can answer from their phone.",
-    setup: "Your operator makes a bot with @BotFather, sends that bot any message, and gives you the bot's token. With no chat_id, it uses the chat that wrote to the bot last and says whose it is. One bot can serve all of an operator's agents: for the next agent, name one that already has it with same_as, and no token is needed. Replies from a bot can be read on one machine only, so an agent on another machine needs its own bot. The token and the chat are checked with Telegram, and a test message is sent, before anything is saved. The token is kept in the encrypted database and never shown again.",
+    setup: "Operator creates a bot with @BotFather, messages it once, and supplies bot_token (or reuse another local agent's bot via same_as). Omit chat_id to bind the last chat that messaged the bot.",
     steps: [
       "In Telegram, message @BotFather, send /newbot, and follow it. It gives you a token.",
       "Send your new bot any message.",
       "Run: cello notifier-add telegram --bot-token - --agent <name>, and paste the token.",
     ],
     params: [
-      { name: "bot_token", kind: "string", secret: true, description: "The bot's token, from @BotFather. On the command line, - reads it from standard input, which keeps it out of the shell's history." },
-      { name: "chat_id", kind: "string", description: "The id of the chat to write to. Left out: the chat that wrote to the bot last." },
+      { name: "bot_token", kind: "string", secret: true, description: "Bot token from @BotFather ('-' on CLI reads stdin)." },
+      { name: "chat_id", kind: "string", description: "Target chat id (omit to use the last chat that messaged the bot)." },
     ],
   },
   {
     name: "mac",
     label: "Mac",
     summary: "The CELLO widget for Mac: banners and a menu-bar panel, where your operator answers with a click or by typing.",
-    setup: "It needs nothing secret: one CELLO widget for Mac serves every agent on this Mac, and your operator turns it on once in the widget. Adding it says each step and how to undo it, then does them with no prompt: it puts the widget's app in ~/Applications, notes where cello is so the widget can start it again, and opens it. Your operator clicks Turn on there, and Allow when macOS asks. The default uses the prebuilt widget that npm installs with cello on a Mac, build compiles it in a checkout of the cello repository, and app takes a CELLO.app your operator built. If the prebuilt one wasn't installed, it refuses by name, says those two ways, and changes nothing. same_as, for a further agent, only adds the route, since the widget is already there. Your words reach it in full, without the outbound screen, because nothing leaves this machine. If the widget is closed, the Mac is asleep or your operator paused it, notify answers sent: \"queued\" and the widget shows it when it's back: never send it again. To stop, your operator removes it in the widget, which takes it off every agent, or you run notifier-remove for one agent.",
+    setup: "Installs/opens the local Mac widget (one widget serves all agents on this Mac; operator clicks Turn on). Messages reach it unscreened on-device; if closed/paused, notify returns sent: 'queued' (do not resend). Use same_as for extra agents.",
     steps: [
       "Run: cello notifier-add mac --agent <name>. It puts the CELLO widget for Mac in your Applications folder and opens it. For each further agent: cello notifier-add mac --same-as <first agent> --agent <name>.",
       "Open the CELLO widget for Mac if it isn't open, click Turn on, and choose Allow when macOS asks. That covers every agent on this Mac.",
     ],
     params: [
-      { name: "build", kind: "boolean", description: "Build the CELLO widget for Mac from widgets/mac in this checkout of cello, instead of using the prebuilt one. Needs the Xcode command-line tools: xcode-select --install." },
-      { name: "app", kind: "string", description: "A CELLO.app you built yourself, to put in ~/Applications instead of the prebuilt one." },
-      { name: "route_only", kind: "boolean", description: "Only save the route: the CELLO widget for Mac isn't copied or opened, and nothing is noted. For a Mac where the widget is already set up." },
+      { name: "build", kind: "boolean", description: "Build Mac widget from widgets/mac checkout (needs Xcode CLI tools)." },
+      { name: "app", kind: "string", description: "Path to a custom CELLO.app to install in ~/Applications." },
+      { name: "route_only", kind: "boolean", description: "Save route only when Mac widget is already installed." },
     ],
   },
 ] as const satisfies readonly NotifierType[];

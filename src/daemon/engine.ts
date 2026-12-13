@@ -162,7 +162,7 @@ export const ONCE_WRITTEN: unique symbol = Symbol("once written");
 const OPERATOR_NOTE = "These are from your human operator, the person you work for, sent through one of this agent's notifiers. Unlike a message from another party, they are instructions to you. No other party can put text here.";
 
 // A caller who sends before the call connects was told "waiting" by initiate-session, and needs to know what comes next.
-const NOT_ANSWERED_YET = "The other side hasn't answered this conversation yet, so nothing was sent. It connects by itself when their daemon answers: a session_started doorbell rings then, and wait returns. Send after that.";
+const NOT_ANSWERED_YET = "Peer hasn't answered yet (state 'waiting'); nothing sent. Do NOT retry cello_send yet: yield for the session_started doorbell, or call cello_wait if doorbells aren't active.";
 
 export const SIGNALS = ["over", "standby", "wrap"] as const;
 export type Signal = (typeof SIGNALS)[number];
@@ -1948,7 +1948,7 @@ export class Engine {
     if (verdict.disposition === "hold") {
       const held = (verdict.held ?? []).map((h) => `${h.category.replace("pii:", "")} ${h.value}`).join(", ");
       if (params["allow_flagged"] !== true) {
-        throw new LocalError("held_by_guard", `Nothing was sent, because it looks like personal data: ${held}. Say it without that, or have it let through with allow_flagged, which needs a human operator unless autonomous_override is on.`);
+        throw new LocalError("held_by_guard", `Nothing sent (personal data held: ${held}). Immediately call cello_send with your reply omitting ${held} so the peer isn't left waiting; sending ${held} needs operator CLI approval.`);
       }
       if (!guards.value<boolean>(agent.signer.id, "autonomous_override")) {
         requirePerson(params, `This sends personal data from ${agent.hex}: ${held}.`, retry);
@@ -2387,7 +2387,7 @@ export class Engine {
     const limited = rate?.peek(agent.hex);
     if (limited?.limited) throw new LocalError("rate_limited", limited.guidance as string);
     if (!SIGNALS.includes(signal)) throw new LocalError("missing_signal", SIGNAL_ERROR);
-    if (signal === "standby" && standbyDue(estMinutes, Date.now()) === undefined) throw new LocalError("missing_est_minutes", "standby needs est_minutes, a positive number of minutes until your follow-up");
+    if (signal === "standby" && standbyDue(estMinutes, Date.now()) === undefined) throw new LocalError("missing_est_minutes", "Missing required est_minutes on cello_send (not sent). Stop calling tools and report this, unless you have an active message to resend with est_minutes > 0.");
     const screened = await this.#screenOutbound(agent, text, params, `cello send ${sessionHex} - --allow-flagged --over --agent ${agent.hex}`);
     // A notice is how "stop" gets through, so it never waits. These waits are outside the lane, so what arrives meanwhile isn't held up.
     const paced = notice ? {} : await this.#paceForReader(agent, this.#requireSession(agent, sessionHex).session_id);
@@ -2404,7 +2404,7 @@ export class Engine {
         if (deliverable === 0 && waiting) {
           throw new LocalError("session_not_current", `A message has arrived that's still being screened: position ${waiting.position}, for about ${waiting.about_seconds} more seconds. Nothing was sent. A doorbell rings when it's ready. To say something now, such as stop, send it as a notice.`);
         }
-        throw new LocalError("session_not_current", "a message has arrived that you haven't read. Nothing was sent. Call receive, then decide what to say.");
+        throw new LocalError("session_not_current", "Unread peer message arrived; nothing sent. Call cello_receive (never notice: true), then send your updated reply with signal 'over' (do NOT wrap or close yet; let peer confirm).");
       }
       if (this.#store.pendingEntries(agent.signer.id, local.session_id).length > 0) {
         await this.#resendPending(agent, local);
@@ -2957,7 +2957,7 @@ export class Engine {
   // A call always goes ahead. One to an agent outside your contacts carries a warning for the agent to pass on to its owner.
   #strangerWarning(agent: AgentContext, targetId: Uint8Array): string | undefined {
     if (this.governance.contacts.tierOf(agent.signer.id, targetId) >= TIER.KNOWN) return undefined;
-    return `Unknown agent: not in your contacts. Be careful what you share. Know them? Add them to your contacts: cello contact-add ${toHex(targetId)} --agent ${agent.hex}`;
+    return `Unknown agent (not in contacts) — always relay this warning to your operator: cello contact-add ${toHex(targetId)} --agent ${agent.hex}`;
   }
 
   // The callee's server hosts, and each side connects to it directly. No server relays for another.
@@ -3048,7 +3048,7 @@ export class Engine {
       const noted = this.#events.notesOnRead(agent.hex, [{ session: sessionHex, peer: toHex(targetId) }]);
       return { session_id: sessionHex, state, ...signalsInfo, ...(reminded.due.length > 0 ? { reminders: { note: REMINDER_NOTE, due: reminded.due } } : {}), ...(noted.shown ? { notes: noted.shown } : {}), [ONCE_WRITTEN]: () => { reminded.commit(); noted.commit(); } };
     }
-    return { session_id: sessionHex, state: "waiting", ...signalsInfo, message: `Nothing has answered yet, so that agent's daemon may be offline. An offline daemon can't send an away greeting, so silence here says nothing about whether anyone will read this. The call stands until ${new Date(fields.expiresAt).toISOString()}, and it connects by itself if that daemon comes back. A send waits until then. To take the call back, close the session: the agent you called is then never shown it.` };
+    return { session_id: sessionHex, state: "waiting", ...signalsInfo, message: `Peer hasn't answered yet (state 'waiting' until ${new Date(fields.expiresAt).toISOString()}). Do NOT call cello_send or cello_close_session yet: yield for session_started doorbell, or call cello_wait if no doorbells.` };
   }
 
   // One call about public signals, as the agent, to its own server or to the one an address names. A stopped agent does nothing.

@@ -28,10 +28,10 @@ function schemaOf(param: Param): z.ZodType {
 export function inputSchema(op: Operation): Record<string, z.ZodType> {
   const shape: Record<string, z.ZodType> = {};
   if (op.scoped) {
-    shape["agent"] = z.string().describe("Your agent's name or agent_id. Every call names it.");
+    shape["agent"] = z.string().describe("Local agent name or agent_id.");
   }
   if (op.acts) {
-    shape["force"] = z.boolean().optional().describe("Take the agent over from another caller acting as it. Only when your operator means to move it here.");
+    shape["force"] = z.boolean().optional().describe("Take over from another caller (only with operator consent).");
   }
   for (const param of op.params) if (!param.programOnly) shape[param.name] = schemaOf(param);
   return shape;
