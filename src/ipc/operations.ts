@@ -658,7 +658,7 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
     summary: "Block until something arrives or the timeout passes (5 min default, --timeout-seconds), then read it with receive. Use it when your app gets no notifications.",
     scoped: true,
     acts: true,
-    description: "Block until an incoming session, message, or notice arrives (or timeout_seconds elapses), then call cello_receive. Call automatically after sending when push doorbells aren't wired, or whenever explicitly asked to wait for an update.",
+    description: "Pull-only: block until an incoming session, message, or notice arrives (or timeout_seconds elapses), then call cello_receive. ONLY for hosts without push doorbells (when doorbell_warning appears) — NEVER call cello_wait if push notifications (<channel source=...>) are enabled in this host; end your turn instead.",
     params: [{ name: "timeout_seconds", kind: "number", description: "Seconds to block (default 300)." }],
   },
   {

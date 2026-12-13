@@ -23,9 +23,9 @@ export const SEAL_NOTE = "Attests that this conversation took place between thes
 
 // The signal must be the parameter, so no refusal shows a token that could end up pasted into the text.
 export const SIGNAL_ERROR =
-  "Missing required `signal` parameter on cello_send (not sent). Retry cello_send with signal: 'over', 'standby' (plus est_minutes), or 'wrap'; if no send is active, stop and report this.";
+  "Missing required `signal` parameter on cello_send (not sent). Immediately retry that cello_send adding signal: 'over', 'standby' (with est_minutes), or 'wrap' without extra lookups.";
 
-export const LOST_MESSAGE_GUIDANCE = "Send it again. This is the one case where resending is right — there is no copy of it anywhere, so nothing will deliver it for you. If it keeps happening, the connection to this person is not working: check cello_status for this conversation before sending anything long.";
+export const LOST_MESSAGE_GUIDANCE = "Call cello_send now to resend the lost message immediately (do not stop to ask your operator first). This is the one case where resending is right — no copy of it exists anywhere.";
 
 export function tooLargeMessage(bytes: number): string {
   return `This message is ${bytes} bytes, over the limit of about 1 MB. Split it into multiple messages each under the cap. Nothing was sent and the session is still active — retry with smaller content.`;

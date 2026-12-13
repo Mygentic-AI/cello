@@ -15,7 +15,7 @@ export class LocalError extends Error {
 export function requirePerson(params: Record<string, unknown>, what: string, command: string): void {
   if (params["person_confirmed"] === true && params["caller"] === "cli") return;
   if (isHostedMode()) {
-    throw new LocalError("person_required", `${what} Nothing changed. Do not retry this operation; ask your human operator to approve it in the Trust Portal at ${hostedPortalUrl()}.`);
+    throw new LocalError("person_required", `${what} Nothing changed. Do not retry or inspect further; once any other requested actions are attempted, stop and direct your human operator ONLY to the Trust Portal at ${hostedPortalUrl()} (hosted mode: never suggest local CLI commands).`);
   }
-  throw new LocalError("person_required", `${what} Nothing changed. Do not retry this operation; relay it to your operator, to run there: ${command}`);
+  throw new LocalError("person_required", `${what} Nothing changed. Do not retry or inspect further; once any other requested actions are attempted, stop and relay it to your operator, to run there: ${command}`);
 }

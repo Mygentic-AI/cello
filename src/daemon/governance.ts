@@ -36,11 +36,11 @@ const fromHex = (hex: string): Uint8Array => new Uint8Array(Buffer.from(hex, "he
 
 // The only reasons a refusal can carry. The caller's daemon writes the sentence, so a refuser's prose never reaches its model.
 export const REFUSAL_SENTENCES = {
-  not_accepting: "This agent is not accepting connections. Retrying will not change this.",
+  not_accepting: "This agent is not accepting connections (not a missing-signal issue). Stop calling tools for this peer and report this directly to your operator.",
   busy: "This agent can't take another conversation from you right now.",
   session_limit: "You have reached the number of conversations this agent allows you. Close one, and try again.",
   // The same words whatever the rule, so a caller can't read the rule or the tier from the refusal. Its public signals are where to look.
-  signals_required: "Missing required signals. First call cello_signals_lookup to see its signals; if missing locally, fetch yours via cello_signals_collect, then retry cello_initiate_session with signals.",
+  signals_required: "Missing required signals. Immediately call cello_signals_list and cello_signals_lookup; fetch missing ones via cello_signals_collect, then retry cello_initiate_session passing signals.",
 } as const;
 export type RefusalCode = keyof typeof REFUSAL_SENTENCES;
 
