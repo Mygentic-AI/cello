@@ -40,7 +40,7 @@ export const REFUSAL_SENTENCES = {
   busy: "This agent can't take another conversation from you right now.",
   session_limit: "You have reached the number of conversations this agent allows you. Close one, and try again.",
   // The same words whatever the rule, so a caller can't read the rule or the tier from the refusal. Its public signals are where to look.
-  signals_required: "This agent asks for signals you didn't show when starting this conversation. Look up its public signals, then start again with the ones it needs.",
+  signals_required: "Missing required signals. First call cello_signals_lookup to see its signals; if missing locally, fetch yours via cello_signals_collect, then retry cello_initiate_session with signals.",
 } as const;
 export type RefusalCode = keyof typeof REFUSAL_SENTENCES;
 

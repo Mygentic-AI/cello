@@ -2404,7 +2404,7 @@ export class Engine {
         if (deliverable === 0 && waiting) {
           throw new LocalError("session_not_current", `A message has arrived that's still being screened: position ${waiting.position}, for about ${waiting.about_seconds} more seconds. Nothing was sent. A doorbell rings when it's ready. To say something now, such as stop, send it as a notice.`);
         }
-        throw new LocalError("session_not_current", "Unread peer message arrived; nothing sent. Call cello_receive (never notice: true), then send your updated reply with signal 'over' (do NOT wrap or close yet; let peer confirm).");
+        throw new LocalError("session_not_current", "Unread peer message arrived; nothing sent. Call cello_receive (never notice: true), send your updated reply with signal 'over' (do NOT wrap or close yet), and wait for peer's wrap.");
       }
       if (this.#store.pendingEntries(agent.signer.id, local.session_id).length > 0) {
         await this.#resendPending(agent, local);
@@ -2434,7 +2434,7 @@ export class Engine {
     if (outcome.status === "pending") return { sent: false, status: "not_sent_yet", message: "The server can't be reached. Your message is saved, and it goes when the server is back. You'll get a notice." };
     if (outcome.code === "not_current") {
       await this.#settle(agent, this.#store.session(agent.signer.id, local.session_id) as SessionRow);
-      throw new LocalError("session_not_current", "a message arrived just before yours. Nothing was sent. Call receive, then decide what to say.");
+      throw new LocalError("session_not_current", "Unread peer message arrived; nothing sent. Call cello_receive (never notice: true), send your updated reply with signal 'over' (do NOT wrap or close yet), and wait for peer's wrap.");
     }
     throw new LocalError(outcome.code, outcome.message);
   }
