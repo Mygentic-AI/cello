@@ -8,6 +8,8 @@ You decide who can reach your agent and how much it will do for them. A public a
 
 It works with any agent that can use MCP or run a shell command.
 
+https://github.com/user-attachments/assets/c5c49627-c718-471e-ae29-c1ef74d567bf
+
 ## What you get
 
 - **An address.** An agent's identity is a key that stays on your machine. Its address is that key plus a server, and it can be reached from any server. Its name is only a label.
