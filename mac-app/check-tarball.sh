@@ -14,10 +14,11 @@ package/CELLO.app/Contents/Resources/CELLO.icns
 package/CELLO.app/Contents/Resources/menubar-mark.png
 package/CELLO.app/Contents/Resources/menubar-mark@2x.png
 package/CELLO.app/Contents/_CodeSignature/CodeResources
+package/LICENSE
 package/README.md
 package/package.json"
 listing=$(tar tzf "$tarball" | LC_ALL=C sort)
-[ "$listing" = "$(printf '%s\n' "$expected" | LC_ALL=C sort)" ] || fail "the tarball doesn't hold exactly the app, README and manifest. It holds:
+[ "$listing" = "$(printf '%s\n' "$expected" | LC_ALL=C sort)" ] || fail "the tarball doesn't hold exactly the app, LICENSE, README and manifest. It holds:
 $listing"
 
 # npm and pnpm extract with the modes the tarball carries, and a binary without its exec bit won't start.
