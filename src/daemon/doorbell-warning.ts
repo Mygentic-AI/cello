@@ -10,6 +10,6 @@ export function doorbellWarning(listeners: Iterable<{ caller: string; onBell?: u
   // A wait in progress (onBell) ends at its first doorbell, so it isn't what wakes a session for good.
   const ringing = [...listeners].filter((listener) => !listener.onBell);
   if (ringing.some((listener) => listener.caller === caller)) return undefined;
-  if (ringing.length > 0) return `Another session is set to be woken for ${agentName}, not this one, so replies will wake that session. To hear them here, take the agent with cello_use_agent and force.`;
+  if (ringing.length > 0) return `Another session is set to be woken for ${agentName}, not this one. Ask your operator before passing force: true to cello_use_agent to take over.`;
   return `This session isn't set to be woken for ${agentName}, so nothing will push a reply here. Take ${agentName} with cello_use_agent (if push doorbells work here), or wait with cello_wait.`;
 }

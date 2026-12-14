@@ -1,7 +1,7 @@
 // What a result or doorbell tells the model to do next, because a model has no other cue.
 // A sentence here is written by this machine, so nothing another party wrote may go into one.
 
-export const WRAP_GUIDANCE = "Counterparty wrapped. Call cello_close_session now — do not reply.";
+export const WRAP_GUIDANCE = "Counterparty wrapped. Do NOT call cello_send to reply — call cello_close_session immediately.";
 export const OVER_GUIDANCE = "Peer sent signal 'over' and expects a reply via cello_send. When picking an option, proposing, or acknowledging a peer correction/update, reply with signal 'over' (never 'wrap') so they confirm.";
 export const STANDBY_GUIDANCE = "Counterparty is working and will follow up when done — no response expected. If doorbells reach you, end your turn: a doorbell wakes you when the reply arrives. To block: call cello_wait with a longer timeout_seconds. To check back later: schedule a cron and call cello_receive then.";
 

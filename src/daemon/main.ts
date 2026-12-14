@@ -127,7 +127,7 @@ function describeCaller(caller: string): string {
 function takeHold(agentHex: string, caller: string, force: boolean): void {
   const holder = holders.get(agentHex);
   if (holder && holder.caller !== caller) {
-    if (!force) throw new LocalError("agent_held", `${describeCaller(holder.caller)} is acting as ${engine.agentName(agentHex)}. Pass force to take it over.`);
+    if (!force) throw new LocalError("agent_held", `${describeCaller(holder.caller)} is acting as ${engine.agentName(agentHex)}. Stop and ask your operator before passing force: true to take over.`);
     for (const listener of [...(listeners.get(agentHex) ?? [])]) {
       if (listener.caller === caller) continue;
       // A wait in progress ends now and says why, rather than running out its time.
@@ -150,9 +150,9 @@ function acting(params: Record<string, unknown>): string {
   return agent;
 }
 
-// A send or a new session from a session no doorbell reaches says so, or it talks and never hears the replies.
+// A send, new session, channel setup, or timed note from an MCP session no doorbell reaches says so, or it never hears the wakeups.
 function withDoorbellWarning<T>(answer: T, agentHex: string, params: Record<string, unknown>): T {
-  const warning = doorbellWarning(listeners.get(agentHex) ?? [], text(params, "caller"), engine.agentName(agentHex));
+  const warning = doorbellWarning(listeners.get(agentHex) ?? [], optionalText(params, "caller") ?? "", engine.agentName(agentHex));
   return warning && answer && typeof answer === "object" ? { ...answer, doorbell_warning: warning } : answer;
 }
 
@@ -416,8 +416,13 @@ async function handle(socket: Socket | undefined, method: string, params: Record
     case "signals_disable":
       return engine.wallet.disable(named(params), text(params, "hash"));
     // Named: that agent, answered as before. Not named: every agent on this daemon, one line each, and one failing stops none of the rest.
-    case "signals_collect":
-      return params["agent"] === undefined ? eachAgent((agent) => engine.wallet.collect(agent)) : engine.wallet.collect(named(params));
+    case "signals_collect": {
+      if (params["agent"] === undefined) return eachAgent((agent) => engine.wallet.collect(agent));
+      const collected = await engine.wallet.collect(named(params));
+      return optionalText(params, "caller")?.startsWith("mcp:") && collected.stored > 0
+        ? { ...collected, next: "Call cello_signals_list for signal_hash values and pass them directly in signals on cello_initiate_session (no need to call cello_signals_enable first)." }
+        : collected;
+    }
     case "signals_request":
       if (text(params, "kind") !== "usage") throw new LocalError("bad_argument", "The only signal an agent can request is usage: cello signals request usage");
       if (params["agent"] === undefined) return eachAgent((agent) => engine.wallet.requestUsage(agent));
@@ -708,7 +713,8 @@ async function handle(socket: Socket | undefined, method: string, params: Record
     case "note_set": {
       const writer = named(params);
       const owner = noteOwner(writer, params);
-      return notes.set(writer, owner, params);
+      const saved = notes.set(writer, owner, params);
+      return params["check_by"] !== undefined ? withDoorbellWarning(saved, owner, params) : saved;
     }
     case "note_get": {
       const reader = named(params);
@@ -725,10 +731,14 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       const owner = noteOwner(writer, params);
       return notes.remove(writer, owner, params["note"]);
     }
-    case "channel_create":
-      return channels.create(acting(params), text(params, "name"), text(params, "type"), optionalText(params, "posting"), params["retention_days"] as number | undefined);
-    case "channel_join":
-      return channels.join(acting(params), text(params, "channel_id"), optionalText(params, "note"));
+    case "channel_create": {
+      const agent = acting(params);
+      return withDoorbellWarning(await channels.create(agent, text(params, "name"), text(params, "type"), optionalText(params, "posting"), params["retention_days"] as number | undefined), agent, params);
+    }
+    case "channel_join": {
+      const agent = acting(params);
+      return withDoorbellWarning(await channels.join(agent, text(params, "channel_id"), optionalText(params, "note")), agent, params);
+    }
     case "channel_leave":
       return channels.leave(acting(params), text(params, "channel_id"));
     case "channel_requests":

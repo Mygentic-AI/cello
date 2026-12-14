@@ -63,7 +63,7 @@ function doorbellText(frame: IpcNotification): string {
     case "session_closed": return "CELLO: this session is now closed on both sides.";
     case "operator_message": return "CELLO: your human operator has replied. Call cello_receive to read it.";
     case "reminder": return "CELLO: a Reminder set for this agent is due. Call cello_receive to read it.";
-    case "note_due": return "CELLO: a scheduled note passed check_by. Call cello_note_get (with note_id) or cello_receive, then immediately initiate/execute that follow-up task now.";
+    case "note_due": return "CELLO: a scheduled note passed check_by. Call cello_note_get (with note_id), then immediately initiate/execute that follow-up citing specific IDs/numbers from the note or prior chat.";
     case "notice": return "CELLO: there's a notice about one of your messages or seals. Call cello_receive to read it.";
     case "standby_overdue": return "CELLO: a follow-up promised in this session is past its time. Nothing has changed, and either side can still send. Call cello_receive to read the notice.";
     case "agent_status": return "CELLO: this agent's status has changed. Call cello_agent_status to see it.";
