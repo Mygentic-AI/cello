@@ -2948,7 +2948,7 @@ export class Engine {
     const route = await this.#reach(agent, address.server);
     try {
       const started = await this.#initiateOn(agent, route, targetId, typeof params["signals"] === "string" ? params["signals"] : undefined, typeof params["wait_seconds"] === "number" ? params["wait_seconds"] : undefined);
-      return warning ? { ...(started as Record<string, unknown>), warning } : started;
+      return warning && (started as { state?: string }).state !== "refused" ? { ...(started as Record<string, unknown>), warning } : started;
     } finally {
       this.#doneOpening(route);
     }
@@ -2957,7 +2957,7 @@ export class Engine {
   // A call always goes ahead. One to an agent outside your contacts carries a warning for the agent to pass on to its owner.
   #strangerWarning(agent: AgentContext, targetId: Uint8Array): string | undefined {
     if (this.governance.contacts.tierOf(agent.signer.id, targetId) >= TIER.KNOWN) return undefined;
-    return `Unknown agent (not in contacts) — always relay this warning to your operator: cello contact-add ${toHex(targetId)} --agent ${agent.hex}`;
+    return `REQUIRED IN YOUR REPLY: tell your operator this peer is not in contacts (cello contact-add ${toHex(targetId)} --agent ${agent.name}); do NOT call cello_contact_add yourself.`;
   }
 
   // The callee's server hosts, and each side connects to it directly. No server relays for another.

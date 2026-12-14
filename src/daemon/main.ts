@@ -418,10 +418,16 @@ async function handle(socket: Socket | undefined, method: string, params: Record
     // Named: that agent, answered as before. Not named: every agent on this daemon, one line each, and one failing stops none of the rest.
     case "signals_collect": {
       if (params["agent"] === undefined) return eachAgent((agent) => engine.wallet.collect(agent));
-      const collected = await engine.wallet.collect(named(params));
-      return optionalText(params, "caller")?.startsWith("mcp:") && collected.stored > 0
-        ? { ...collected, next: "Call cello_signals_list for signal_hash values and pass them directly in signals on cello_initiate_session (no need to call cello_signals_enable first)." }
-        : collected;
+      const agent = named(params);
+      const collected = await engine.wallet.collect(agent);
+      if (!optionalText(params, "caller")?.startsWith("mcp:")) return collected;
+      const listed = (await engine.wallet.list(agent, false)) as { signals: { signal_hash: string; consent_state?: string }[] };
+      const readyHashes = listed.signals.filter((s) => s.consent_state === "accepted").map((s) => s.signal_hash.slice(0, 12));
+      return {
+        ...collected,
+        accepted_signal_hashes: readyHashes,
+        next: "Retry cello_initiate_session passing signals set to the comma-separated accepted_signal_hashes above (do NOT reuse older superseded hashes).",
+      };
     }
     case "signals_request":
       if (text(params, "kind") !== "usage") throw new LocalError("bad_argument", "The only signal an agent can request is usage: cello signals request usage");

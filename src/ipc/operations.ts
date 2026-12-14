@@ -319,7 +319,7 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
     summary: "Add a contact by its agent_id, at tier known. If it's currently blocked, this needs a human operator.",
     scoped: true,
     acts: false,
-    description: "Add a contact by its agent_id, which makes an unknown agent known: a few more conversations at once, and more bytes. Whitelisted and vip only come from contact-set-tier. If it's blocked, adding it lifts the block, so that needs a human operator.",
+    description: "Add a contact by its agent_id at tier known (more concurrent chats/bytes; unblocking requires a human). Only call when your operator asks to add a contact — never auto-add strangers just to message them.",
     params: [
       { name: "contact", kind: "string", required: true, positional: true, description: "Its agent_id, 64 hex characters" },
       { name: "moniker", kind: "string", description: "Your own name for it." },
