@@ -62,7 +62,7 @@ jobs:
   mac-app:
     name: Build, check and publish the Mac app (beta)
     needs: verify
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
