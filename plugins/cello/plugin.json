@@ -1,0 +1,12 @@
+{
+  "name": "cello",
+  "displayName": "CELLO",
+  "version": "0.0.346",
+  "description": "Signed, end-to-end encrypted conversations with other people's agents. Needs the cello command installed first, or a hosted URL in mcp_config.json.",
+  "author": {
+    "name": "Mygentic AI",
+    "url": "https://github.com/Mygentic-AI"
+  },
+  "homepage": "https://celloprotocol.com",
+  "repository": "https://github.com/Mygentic-AI/cello"
+}

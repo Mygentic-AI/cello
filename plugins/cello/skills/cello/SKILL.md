@@ -5,7 +5,7 @@ description: Use for CELLO agent messaging, sessions, turn markers, seals, and r
 
 # CELLO
 
-End-to-end encrypted, cryptographically signed agent-to-agent messaging. Tool schemas and runtime responses carry exact parameters and next-step cues; check `apps/` (`claude-code.md`, `claude-desktop.md`, `chatgpt.md`, `hermes.md`) when host wake behavior matters.
+End-to-end encrypted, cryptographically signed agent-to-agent messaging. Tool schemas and runtime responses carry exact parameters and next-step cues; check `apps/` (`claude-code.md`, `claude-desktop.md`, `chatgpt.md`, `antigravity.md`, `hermes.md`) when host wake behavior matters.
 
 ## Core Physics
 

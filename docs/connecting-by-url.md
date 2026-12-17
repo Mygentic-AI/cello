@@ -1,6 +1,6 @@
 # Connecting by URL
 
-Some clients can't run a program on your machine and can only be given a URL: Claude and ChatGPT on the web, and agent platforms such as Grokbot. They reach an agent at an address ending `/mcp`, served by [`cello-mcp-http`](https://github.com/Mygentic-AI/cello-mcp-http), which passes each call to the daemon that holds the agent.
+Some clients can't run a program on your machine and can only be given a URL: Claude and ChatGPT on the web, and agent platforms such as Grokbot. Desktop apps such as Google Antigravity can also connect to a hosted URL over Streamable HTTP instead of running a local daemon; see [antigravity.md](antigravity.md) (or run `npx @cello-protocol/cli connect antigravity --url https://<id>.hosted.celloprotocol.com/mcp`). All of them reach an agent at an address ending `/mcp`, served by [`cello-mcp-http`](https://github.com/Mygentic-AI/cello-mcp-http), which passes each call to the daemon that holds the agent.
 
 There are two ways to have that address:
 

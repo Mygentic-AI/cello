@@ -1,17 +1,17 @@
 // cello setup --install-mcp: connects the apps on this machine, and says exactly what it changed. Nothing here leaves the machine.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, extname, join, win32 } from "node:path";
+import { dirname, extname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export interface McpInstallLine { app: string; outcome: "installed" | "updated" | "unchanged" | "not_found" | "failed"; detail: string }
 
 const CLAUDE_WAIT_MS = 120_000;
 
-function writeAtomically(path: string, text: string): void {
+function writeAtomically(path: string, data: string | Uint8Array): void {
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(`${path}.cello-tmp`, text, { mode: 0o600 });
+  writeFileSync(`${path}.cello-tmp`, data, { mode: 0o600 });
   renameSync(`${path}.cello-tmp`, path);
 }
 
@@ -114,10 +114,166 @@ function chatGptDesktop(home: string, command: string, args: string[]): McpInsta
   return { app, outcome: "installed", detail: `added [mcp_servers.cello] to ${path}. Restart the app. Messages wait for your next turn there, because nothing wakes it.` };
 }
 
+export function antigravityFolder(home: string): string {
+  return join(home, ".gemini", "config");
+}
+
+function syncDirectory(sourceDir: string, targetDir: string): boolean {
+  let changed = false;
+  if (!existsSync(targetDir)) {
+    mkdirSync(targetDir, { recursive: true });
+    changed = true;
+  }
+  const sourceEntries = readdirSync(sourceDir, { withFileTypes: true });
+  const expectedNames = new Set(sourceEntries.map((entry) => entry.name));
+  for (const existing of readdirSync(targetDir, { withFileTypes: true })) {
+    if (!expectedNames.has(existing.name)) {
+      rmSync(join(targetDir, existing.name), { recursive: true, force: true });
+      changed = true;
+    }
+  }
+  for (const entry of sourceEntries) {
+    const src = join(sourceDir, entry.name);
+    const dst = join(targetDir, entry.name);
+    if (entry.isDirectory()) {
+      if (existsSync(dst) && !readdirSync(targetDir, { withFileTypes: true }).find((e) => e.name === entry.name)?.isDirectory()) {
+        rmSync(dst, { recursive: true, force: true });
+        changed = true;
+      }
+      if (syncDirectory(src, dst)) changed = true;
+    } else if (entry.isFile()) {
+      const content = readFileSync(src);
+      const current = existsSync(dst) ? readFileSync(dst) : null;
+      if (!current || !current.equals(content)) {
+        writeAtomically(dst, content);
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+function writeJsonIfChanged(path: string, value: unknown): { changed: boolean; before?: unknown; invalid?: boolean } {
+  const nextText = `${JSON.stringify(value, null, 2)}\n`;
+  let before: unknown;
+  if (existsSync(path)) {
+    const raw = readFileSync(path, "utf8");
+    if (raw === nextText) return { changed: false };
+    try {
+      before = JSON.parse(raw) as unknown;
+    } catch {
+      return { changed: false, invalid: true };
+    }
+  }
+  writeAtomically(path, nextText);
+  return { changed: true, before };
+}
+
+function installAntigravityPlugin(home: string, packageRoot: string, entry: Record<string, unknown>, requireExisting: boolean): McpInstallLine {
+  const app = "Antigravity";
+  const folder = antigravityFolder(home);
+  if (requireExisting && !existsSync(folder) && !existsSync(join(home, ".gemini", "antigravity"))) {
+    return { app, outcome: "not_found", detail: `no ${folder}` };
+  }
+  const sourcePlugin = join(packageRoot, "plugins", "cello");
+  const manifestPath = join(sourcePlugin, "plugin.json");
+  if (!existsSync(manifestPath)) {
+    return { app, outcome: "failed", detail: `missing ${manifestPath}` };
+  }
+  let manifest: Record<string, unknown>;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+  } catch {
+    return { app, outcome: "failed", detail: `${manifestPath} isn't valid JSON` };
+  }
+
+  const pluginDir = join(folder, "plugins", "cello");
+  const existed = existsSync(pluginDir);
+  const manifestWrite = writeJsonIfChanged(join(pluginDir, "plugin.json"), manifest);
+  if (manifestWrite.invalid) return { app, outcome: "failed", detail: `${join(pluginDir, "plugin.json")} isn't valid JSON, so it was left alone` };
+
+  const mcpPath = join(pluginDir, "mcp_config.json");
+  let existingMcp: { mcpServers?: Record<string, unknown> } & Record<string, unknown> = {};
+  if (existsSync(mcpPath)) {
+    try {
+      existingMcp = JSON.parse(readFileSync(mcpPath, "utf8")) as typeof existingMcp;
+    } catch {
+      return { app, outcome: "failed", detail: `${mcpPath} isn't valid JSON, so it was left alone` };
+    }
+  }
+  const beforeEntry = existingMcp.mcpServers?.["cello"];
+  const mcpChanged = JSON.stringify(beforeEntry) !== JSON.stringify(entry);
+  if (mcpChanged) {
+    writeAtomically(mcpPath, `${JSON.stringify({ ...existingMcp, mcpServers: { ...existingMcp.mcpServers, cello: entry } }, null, 2)}\n`);
+  }
+
+  let assetsChanged = false;
+  for (const sub of ["skills", "agents"]) {
+    const srcSub = join(sourcePlugin, sub);
+    if (existsSync(srcSub) && syncDirectory(srcSub, join(pluginDir, sub))) assetsChanged = true;
+  }
+
+  if (!manifestWrite.changed && !mcpChanged && !assetsChanged) {
+    return { app, outcome: "unchanged", detail: `${pluginDir} already matches this version` };
+  }
+  const outcome = existed ? "updated" : "installed";
+  const replaced = mcpChanged && beforeEntry !== undefined ? ` (replaced ${JSON.stringify(beforeEntry)})` : "";
+  if (typeof entry["url"] === "string") {
+    return {
+      app,
+      outcome,
+      detail: `${outcome} the CELLO plugin in ${pluginDir} for ${entry["url"]}${replaced}. Enable CELLO under Plugins in Antigravity, click Authenticate on cello under MCP Servers, and enter your 10-minute one-time connection code.`,
+    };
+  }
+  return {
+    app,
+    outcome,
+    detail: `${outcome} the CELLO plugin in ${pluginDir}${replaced}. Refresh or restart Antigravity if it doesn't appear under Plugins yet. Messages wait for your next turn there, because nothing wakes it.`,
+  };
+}
+
+export interface ConnectAntigravityOptions {
+  url?: string;
+  token?: string;
+  home?: string;
+  packageRoot?: string;
+}
+
+export function connectAntigravity(options: ConnectAntigravityOptions = {}): McpInstallLine {
+  const here = fileURLToPath(import.meta.url);
+  const packageRoot = options.packageRoot ? resolve(options.packageRoot) : join(dirname(here), "..");
+  const home = options.home ?? homedir();
+  if (options.token !== undefined && options.url === undefined) {
+    throw new Error("--token requires --url");
+  }
+  if (options.url !== undefined) {
+    let parsed: URL;
+    try {
+      parsed = new URL(options.url);
+    } catch {
+      throw new Error(`--url isn't a valid URL: ${options.url}`);
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error(`--url must start with https:// or http://, got ${options.url}`);
+    }
+    const entry: Record<string, unknown> = options.token
+      ? { url: options.url, headers: { Authorization: `Bearer ${options.token}` } }
+      : { url: options.url };
+    return installAntigravityPlugin(home, packageRoot, entry, false);
+  }
+  const args = [join(dirname(here), `mcp${extname(here)}`)];
+  return installAntigravityPlugin(home, packageRoot, { command: process.execPath, args }, false);
+}
+
 export function installMcp(home = homedir()): McpInstallLine[] {
   const here = fileURLToPath(import.meta.url);
   const packageRoot = join(dirname(here), "..");
   // By full path: a desktop app doesn't start with the shell's PATH, so it wouldn't find node or cello-mcp.
   const args = [join(dirname(here), `mcp${extname(here)}`)];
-  return [claudeCode(packageRoot), claudeDesktop(home, process.execPath, args), chatGptDesktop(home, process.execPath, args)];
+  return [
+    claudeCode(packageRoot),
+    claudeDesktop(home, process.execPath, args),
+    chatGptDesktop(home, process.execPath, args),
+    installAntigravityPlugin(home, packageRoot, { command: process.execPath, args }, true),
+  ];
 }

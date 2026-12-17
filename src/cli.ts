@@ -15,6 +15,7 @@ import { exportTranscript, runLocal } from "./local-operations.ts";
 import { formatConfirmPreview, sanitizeTerminalText } from "./terminal-preview.ts";
 import { type MacAppEnv, addNotifier, macAppEnv } from "./mac-app.ts";
 import { daemonUnit, installBridge } from "./hermes-bridge.ts";
+import { connectAntigravity } from "./install-mcp.ts";
 import { SETUP_HELP, setup } from "./setup.ts";
 import { commandSigner, parseRootName, signIssuerListFile } from "./issuer-list-sign.ts";
 import { RootKeysNotConfigured } from "./protocol/issuer-list.ts";
@@ -110,6 +111,7 @@ const SECTIONS: readonly { group: string; intro: readonly string[]; rows: readon
       ["logout", "Stop the daemon. Conversations carry on after the next login."],
       "dashboard",
       ["bridge", "Connect another agent app to an agent on this machine, so it can use CELLO. Today: Hermes."],
+      ["connect", "Install the CELLO plugin and MCP config in another app, local or hosted URL. Today: Antigravity."],
     ],
   },
   { group: "Agents", intro: [], rows: ["agents", "use-agent", "stop-using-agent", "status", "create-agent", "rename-agent", "moniker", "agent-status", "suspend", "retire"] },
@@ -230,7 +232,8 @@ function overview(): string {
 
 Start here:
   cello setup --code <code>            Set up this machine and its first agent. Get the code at trust.celloprotocol.com.
-  cello setup --install-mcp            Connect Claude Code, Claude Desktop and ChatGPT Desktop.
+  cello setup --install-mcp            Connect Claude Code, Claude Desktop, ChatGPT Desktop and Antigravity.
+  cello connect antigravity --url ...  Connect Google Antigravity to a hosted CELLO Streamable HTTP URL.
   cello agents                         Your agents, and the address others reach each one by. cello invite gives a code.
   cello use-agent --agent <name>       Act as this agent from now on. A shell with its own CELLO_CALLER needs this once.
   cello initiate-session <address>     Start a conversation. It prints a session_id.
@@ -552,6 +555,43 @@ async function bridgeCommand(args: string[]): Promise<void> {
   process.stdout.write(`${result.output}\n`);
 }
 
+const CONNECT_USAGE = `Usage: cello connect antigravity [--url <https-mcp-url>] [--token <bearer-token>]
+
+Install the CELLO plugin and MCP configuration into Google Antigravity (~/.gemini/config/plugins/cello/).
+With --url, configures a hosted or remote Streamable HTTP endpoint (such as https://<id>.hosted.celloprotocol.com/mcp).
+Without --url, configures the local cello-mcp program on this machine.
+`;
+
+function connectCommand(args: string[]): void {
+  const [target, ...rest] = args;
+  if (target === undefined || target === "--help" || target === "-h") {
+    process.stdout.write(CONNECT_USAGE);
+    return;
+  }
+  if (target !== "antigravity") usageError(`no such app: ${target}. Only antigravity exists.`);
+  if (rest.includes("--help") || rest.includes("-h")) {
+    process.stdout.write(CONNECT_USAGE);
+    return;
+  }
+  const values: Record<string, string> = {};
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i] as string;
+    if (arg === "--url" || arg === "--token") {
+      const value = rest[++i];
+      if (value === undefined) usageError(`${arg} needs a value`);
+      values[arg] = value;
+    } else usageError(`unknown option ${arg}. ${CONNECT_USAGE}`);
+  }
+  let line;
+  try {
+    line = connectAntigravity({ url: values["--url"], token: values["--token"] });
+  } catch (err: unknown) {
+    usageError(err instanceof Error ? err.message : String(err));
+  }
+  if (line.outcome === "failed") fail(`${line.app}: ${line.outcome}. ${line.detail}\n`, EXIT_REFUSED);
+  process.stdout.write(`${line.app}: ${line.outcome}. ${line.detail}\n`);
+}
+
 async function screenerCommand(args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   const yes = rest.includes("--yes");
@@ -693,6 +733,7 @@ async function main(): Promise<void> {
   }
   if (command === "screener") return screenerCommand(args);
   if (command === "bridge") return bridgeCommand(args);
+  if (command === "connect") return connectCommand(args);
   if (command === "issuer-list-sign") {
     if (wantsHelp) {
       process.stdout.write("Usage: cello issuer-list-sign --in <file> --out <file> --root <enclave|kms|paper> --signer-command <command>\n\nAdd one root key's signature to the signed issuer list. --in is the list as JSON, or a file another root has already signed. The command gets the message on stdin and prints the raw 64-byte signature in hex. A list needs two roots.\n");

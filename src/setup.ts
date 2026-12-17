@@ -53,7 +53,7 @@ At a terminal it asks for the agent's name, your email and the emailed code, one
   --issuer     The issuer, if it isn't the default.
   --concierge  The agent to call at the end. Give none to skip the call this once, and keep the setting as it is.
   --yes        Start the daemon without asking.
-  --install-mcp  Find Claude Code, Claude Desktop and ChatGPT Desktop on this machine, connect each one, and say what changed. Without it, setup only prints the Claude Code commands.
+  --install-mcp  Find Claude Code, Claude Desktop, ChatGPT Desktop and Antigravity on this machine, connect each one, and say what changed. Without it, setup only prints the Claude Code commands.
   --json       Answer in JSON.
 `;
 

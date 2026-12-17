@@ -9,6 +9,7 @@ const versionOf = (path: string): string => (JSON.parse(readFileSync(new URL(pat
 
 test("the plugin's version is the package's, so every release reaches an installed plugin", () => {
   assert.equal(versionOf("../plugins/cello/.claude-plugin/plugin.json"), versionOf("../package.json"));
+  assert.equal(versionOf("../plugins/cello/plugin.json"), versionOf("../package.json"));
 });
 
 // The Mac app speaks the daemon's operator socket, so it ships with each release. pnpm writes workspace:* as the mac
