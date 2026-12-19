@@ -69,6 +69,7 @@ async function startTestRelay() {
 
   const agents = new Map<string, { identity: PublicIdentity; encryptionKey?: unknown }>();
   const sockets = new Map<string, Set<WebSocket>>();
+  const mutedAgents = new Set<string>();
   const sessions = new Map<string, StoredSession>();
 
   const sessionOnWire = (s: StoredSession) => {
@@ -90,6 +91,7 @@ async function startTestRelay() {
   };
 
   const pushSession = (agentHex: string, s: StoredSession) => {
+    if (mutedAgents.has(agentHex)) return;
     const wire = sessionOnWire(s);
     for (const ws of sockets.get(agentHex) ?? []) {
       if (ws.readyState === ws.OPEN) {
@@ -220,6 +222,12 @@ async function startTestRelay() {
               ok({ state: "closed" });
               break;
             }
+            case "session.withdraw": {
+              const sessionId = fromB64(frame.params["sessionId"], "sessionId");
+              sessions.delete(toHex(sessionId));
+              ok({ state: "withdrawn" });
+              break;
+            }
             case "session.confirm": {
               const sessionId = fromB64(frame.params["sessionId"], "sessionId");
               const confirm = signedConfirm.decode(frame.params["confirm"], "confirm");
@@ -255,6 +263,10 @@ async function startTestRelay() {
     url: `ws://127.0.0.1:${port}/v1`,
     hostPort: `127.0.0.1:${port}`,
     hasEncryptionKey: (agentHex: string) => Boolean(agents.get(agentHex)?.encryptionKey),
+    setMuted: (agentHex: string, muted: boolean) => {
+      if (muted) mutedAgents.add(agentHex);
+      else mutedAgents.delete(agentHex);
+    },
     close: () => {
       for (const c of wss.clients) c.terminate();
       wss.close();
@@ -475,6 +487,12 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
     assert.equal(janOnMateusz.tier, "known");
     assert.equal(janOnMateusz.provenance, "invite_voucher");
 
+    // Stale knock from Step 1 was cleared from Mateusz's inbox upon voucher promotion
+    const mateuszInbox = (await mateusz.client.call("inbox", { agent: "Mateusz" })) as {
+      refused_callers: { contact_id: string }[];
+    };
+    assert.equal(mateuszInbox.refused_callers.find((k) => k.contact_id === jan.agentId), undefined);
+
     // 3. Replay / idempotency + 2nd caller rejected once max_uses (1) exhausted
     const janCall2 = (await jan.client.call("initiate_session", {
       agent: "Jan",
@@ -615,12 +633,86 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
     assert.equal(cliMinted.two_way, true);
     assert.equal(cliMinted.max_uses, 3);
 
+    // Bare `cello invite` surfaces `active_two_way` while grants are live, and hides it once revoked
+    const withActive = (await mateusz.client.call("invite", { agent: "Mateusz" })) as {
+      active_two_way?: { code: string; remaining_uses: number }[];
+    };
+    assert.ok(withActive.active_two_way?.some((g) => g.code === cliMinted.code && g.remaining_uses === 3));
+
     const cliRevoke = await execFileAsync(
       process.execPath,
       [cliEntry, "invite", "--revoke", cliMinted.code, "--agent", "Mateusz"],
       { env: { ...process.env, CELLO_HOME: mateusz.home } },
     );
     assert.equal((JSON.parse(cliRevoke.stdout) as { revoked: boolean }).revoked, true);
+
+    // 9. Signal-rule refusal (`signals_required`) does NOT burn single-use slot OR wipe `inbound_voucher`;
+    //    offline inviter (`waiting` + `close_session` withdrawal) also preserves `inbound_voucher`;
+    //    and bogus voucher from issuer is rejected by `inviteUse`
+    const bogusCode = "B9G8S7X";
+    issuer.injectCustomCode({ code: bogusCode, agentId: mateusz.agentId, name: "Mateusz", voucher: "AAAA" });
+    const zosiaBogus = (await zosia.client.call("invite_use", { agent: "Zosia", code: bogusCode })) as { two_way?: boolean };
+    assert.equal(zosiaBogus.two_way, undefined, "malformed voucher from issuer must not report two_way: true");
+
+    const tomek = await boot("Tomek");
+    const protectedVoucher = (await mateusz.client.call("invite", {
+      agent: "Mateusz",
+      two_way: true,
+    })) as { code: string };
+    await tomek.client.call("invite_use", { agent: "Tomek", code: protectedVoucher.code });
+
+    // Offline inviter (`waiting` + `close_session` withdrawal, as `cello setup --invite` does): preserves `inbound_voucher`
+    relay.setMuted(mateusz.agentId, true);
+    const waitingAttempt = (await tomek.client.call("initiate_session", {
+      agent: "Tomek",
+      target: mateusz.agentId,
+      wait_seconds: 1,
+      caller: "cli",
+    })) as { state: string; session_id: string };
+    assert.equal(waitingAttempt.state, "waiting");
+    await tomek.client.call("close_session", { agent: "Tomek", session_id: waitingAttempt.session_id, caller: "cli" });
+    relay.setMuted(mateusz.agentId, false);
+
+    // Inbound signal rule (`github` required on `known`) refuses Tomek without burning slot or wiping `inbound_voucher`
+    await mateusz.client.call("signal_rule_set", {
+      agent: "Mateusz",
+      direction: "inbound",
+      scope: "tier",
+      target: "known",
+      require_types: "github",
+      caller: "cli",
+    });
+    const sigRefused = (await tomek.client.call("initiate_session", {
+      agent: "Tomek",
+      target: mateusz.agentId,
+      wait_seconds: 3,
+      caller: "cli",
+    })) as { state: string; message?: string };
+    assert.equal(sigRefused.state, "refused");
+    assert.match(sigRefused.message ?? "", /signals/i);
+
+    // Tomek was NOT promoted to `known` and the 1-use slot is STILL intact (`remaining_uses === 1`)
+    const contactsDuringRule = (await mateusz.client.call("contacts", { agent: "Mateusz" })) as {
+      contacts: { contact_id: string }[];
+    };
+    assert.equal(contactsDuringRule.contacts.find((c) => c.contact_id === tomek.agentId), undefined);
+
+    // Once the signal rule is cleared, Tomek's retry with the preserved voucher succeeds and promotes Tomek!
+    await mateusz.client.call("signal_rule_clear", {
+      agent: "Mateusz",
+      direction: "inbound",
+      scope: "tier",
+      target: "known",
+      caller: "cli",
+      person_confirmed: true,
+    });
+    const tomekAdmitted = (await tomek.client.call("initiate_session", {
+      agent: "Tomek",
+      target: mateusz.agentId,
+      wait_seconds: 5,
+      caller: "cli",
+    })) as { state: string };
+    assert.equal(tomekAdmitted.state, "active");
   } finally {
     for (const d of daemons) d.stop();
     issuer.close();

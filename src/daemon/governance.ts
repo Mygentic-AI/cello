@@ -102,8 +102,8 @@ export class Governance {
 
   // ---- The gate. Runs before any key material exists, and asks nobody: a call either fits what the owner set or it's refused. ----
 
-  admit(agentId: Uint8Array, callerId: Uint8Array): { code: RefusalCode; limit?: number } | null {
-    const tier = this.contacts.tierOf(agentId, callerId);
+  admit(agentId: Uint8Array, callerId: Uint8Array, tierOverride?: Tier): { code: RefusalCode; limit?: number } | null {
+    const tier = tierOverride ?? this.contacts.tierOf(agentId, callerId);
     const limits = this.reach.limitsFor(agentId, tier);
     if (limits.shut) return { code: "not_accepting" };
     const quietMs = this.reach.number(agentId, "limits.quiet_minutes") * 60_000;

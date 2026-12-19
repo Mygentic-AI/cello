@@ -81,7 +81,7 @@ import { BadIssuerUrl, IssuerClient, IssuerRefused, IssuerUnreachable, parseIssu
 import { EncryptionKeys, PresentedStore, ensurePresentedSchema } from "./presented.ts";
 import { MAX_PRESENTED_SIGNALS, PresentedTooMany, checkEncryptionKey, openUnderSession, sealUnderSession } from "../protocol/presented-signals.ts";
 import { InviteGrants } from "./invite-grants.ts";
-import { decodeVoucherWire, openOfferBox, parseInviteTtl, parseInviteUses, sealOfferBox, signInviteVoucher } from "./invite-voucher.ts";
+import { decodeVoucherWire, inspectInviteVoucher, openOfferBox, parseInviteTtl, parseInviteUses, sealOfferBox, signInviteVoucher, verifyInviteVoucher } from "./invite-voucher.ts";
 import type { ChannelHost } from "./channels.ts";
 import type { NotifierHost } from "./notifiers.ts";
 import { PlainTextServer, formatAddress, parseAddress, serverUrlFrom } from "./address.ts";
@@ -91,7 +91,7 @@ import { logEvent } from "./log.ts";
 import { OutboundRateLimiter } from "./rate-limit.ts";
 import { type LanguageGuard, type ModelFact, OutboundScreen, type ScreenJob, type ScreeningLevel, ScreeningQueue } from "./screening.ts";
 import { currentText, DEFAULT_SERVER_URL, type Settings, loadSettings } from "./settings.ts";
-import { TIER, tierName } from "./tiers.ts";
+import { TIER, type Tier, tierName } from "./tiers.ts";
 import { type Evaluation, type RuleDirection, evaluate, isNoRule } from "./signal-rules.ts";
 import type { AgentStatusRow, EntryRow, OutboxRow, SessionRow, Store } from "./store.ts";
 import type { InboundVerdict } from "../screener/inbound.ts";
@@ -141,18 +141,24 @@ const greetingKey = (contentKey: Uint8Array): Uint8Array => new Uint8Array(creat
 const refusalKey = (sharedSecret: Uint8Array): Uint8Array => new Uint8Array(createHash("sha256").update("cello-session-refusal").update(sharedSecret).digest());
 
 // Only these words ever come out of a refusal, whatever the other side put in it.
-function refusalSentence(opened: Uint8Array | null): string {
+function parseRefusal(opened: Uint8Array | null): { code: RefusalCode | null; sentence: string } {
   const fallback = "This agent refused the conversation.";
-  if (!opened) return fallback;
+  if (!opened) return { code: null, sentence: fallback };
   let parsed: { code?: unknown; limit?: unknown };
   try {
     parsed = JSON.parse(new TextDecoder().decode(opened)) as typeof parsed;
   } catch {
-    return fallback;
+    return { code: null, sentence: fallback };
   }
-  if (typeof parsed.code !== "string" || !Object.hasOwn(REFUSAL_SENTENCES, parsed.code)) return fallback;
-  const sentence = REFUSAL_SENTENCES[parsed.code as RefusalCode];
-  return Number.isSafeInteger(parsed.limit) ? `${sentence} The limit is ${parsed.limit as number}.` : sentence;
+  if (typeof parsed.code !== "string" || !Object.hasOwn(REFUSAL_SENTENCES, parsed.code)) {
+    return { code: null, sentence: fallback };
+  }
+  const code = parsed.code as RefusalCode;
+  const sentence = REFUSAL_SENTENCES[code];
+  return {
+    code,
+    sentence: Number.isSafeInteger(parsed.limit) ? `${sentence} The limit is ${parsed.limit as number}.` : sentence,
+  };
 }
 
 export { LocalError };
@@ -337,6 +343,7 @@ export class Engine {
   readonly #keys: EncryptionKeys;
   readonly #presented: PresentedStore;
   readonly #inviteGrants: InviteGrants;
+  readonly #offerVouchers = new Map<string, Uint8Array>();
   readonly #keyBusy = new Set<string>();
   readonly #issuerOutboxBusy = new Set<string>();
   readonly #away: Away;
@@ -1120,12 +1127,20 @@ export class Engine {
     const sharedSecret = await mlKemDecapsulate(local.mlkem_seed as Uint8Array, refusal.fields.mlKemCiphertext);
     const opened = openSessionContent(refusalKey(sharedSecret), refusal.fields.sealedReason);
     sharedSecret.fill(0);
-    const sentence = refusalSentence(opened);
+    const { code: refusalCode, sentence } = parseRefusal(opened);
     this.#store.updateSession(agent.signer.id, local.session_id, { state: "closed", fault: "refused", x25519_secret: null, mlkem_seed: null });
-    if (this.governance.contacts.get(agent.signer.id, local.counterparty_id)?.inbound_voucher) {
-      this.governance.contacts.put(agent.signer.id, local.counterparty_id, { inbound_voucher: null });
-    }
     const sessionHex = toHex(local.session_id);
+    const sentVoucher = this.#offerVouchers.get(agent.hex + sessionHex);
+    this.#offerVouchers.delete(agent.hex + sessionHex);
+    // Clear inbound_voucher ONLY when this exact voucher was delivered and the callee refused with `not_accepting`
+    // (revoked, exhausted, expired, or blocked). Recoverable refusals (`signals_required`, `busy`, `session_limit`, `stopped`)
+    // and offers sent without the voucher (missing callee encryptionKey) preserve `inbound_voucher` for retry.
+    if (sentVoucher && refusalCode === "not_accepting") {
+      const current = this.governance.contacts.get(agent.signer.id, local.counterparty_id)?.inbound_voucher;
+      if (current && equalBytes(new Uint8Array(current), sentVoucher)) {
+        this.governance.contacts.put(agent.signer.id, local.counterparty_id, { inbound_voucher: null });
+      }
+    }
     this.#refusals.set(agent.hex + sessionHex, sentence);
     logEvent("session.was_refused", { agent: agent.hex, session: sessionHex });
     this.#notify(agent, local.session_id, `${toHex(local.counterparty_id)} refused this conversation: ${sentence}`);
@@ -1171,25 +1186,46 @@ export class Engine {
     const { fields } = offer;
     // A stopped agent's tiers don't get a say, and a refused knock isn't counted against the caller.
     this.#refuseIfStopped(agent, this.#url);
-    if (voucher) {
-      this.#inviteGrants.admitVoucher({
+    const voucherCheck = voucher
+      ? this.#inviteGrants.canAdmitVoucher({
+          agentId: agent.signer.id,
+          edPublicKey: agent.signer.publicIdentity.ed,
+          callerId: fields.callerId,
+          voucherBytes: voucher,
+          contacts: this.governance.contacts,
+        })
+      : "rejected";
+    const effectiveTier = voucherCheck === "promotable" ? TIER.KNOWN : undefined;
+    const refusal = this.governance.admit(agent.signer.id, fields.callerId, effectiveTier);
+    if (refusal) {
+      await this.#refuseOffer(agent, offer, refusal);
+      return undefined;
+    }
+    // Then the signals they showed. The refusal is the same sentence whatever the rule, so it tells the caller nothing about the rule or its tier.
+    const judged = await this.#judge(agent, "inbound", fields.callerId, theirs, effectiveTier);
+    if (!judged.pass) {
+      await this.#refuseOffer(agent, offer, { code: "signals_required" });
+      return undefined;
+    }
+    if (voucher && voucherCheck !== "rejected") {
+      const admitted = this.#inviteGrants.admitVoucher({
         agentId: agent.signer.id,
         edPublicKey: agent.signer.publicIdentity.ed,
         callerId: fields.callerId,
         voucherBytes: voucher,
         contacts: this.governance.contacts,
       });
-    }
-    const refusal = this.governance.admit(agent.signer.id, fields.callerId);
-    if (refusal) {
-      await this.#refuseOffer(agent, offer, refusal);
-      return undefined;
-    }
-    // Then the signals they showed. The refusal is the same sentence whatever the rule, so it tells the caller nothing about the rule or its tier.
-    const judged = await this.#judge(agent, "inbound", fields.callerId, theirs);
-    if (!judged.pass) {
-      await this.#refuseOffer(agent, offer, { code: "signals_required" });
-      return undefined;
+      if (voucherCheck === "promotable" && admitted === "rejected") {
+        // Concurrent --revoke or expiry landed while #judge awaited: re-check actual tier before admitting.
+        const fallbackRefusal = this.governance.admit(agent.signer.id, fields.callerId);
+        if (fallbackRefusal) {
+          await this.#refuseOffer(agent, offer, fallbackRefusal);
+          return undefined;
+        }
+      }
+      if (admitted === "promoted") {
+        this.governance.reach.forgetRefusal(agent.signer.id, fields.callerId);
+      }
     }
     const own = await generateSessionEphemeral();
     const { ciphertext, sharedSecret } = await mlKemEncapsulate(fields.mlKemPublic);
@@ -1252,8 +1288,8 @@ export class Engine {
 
   // Judges a call by the signals the other side showed, against the rule that applies: this contact's, else its tier's, else the default. No rule passes.
   // Only signals from an issuer that counts here are counted, so an issuer nobody recognises can't satisfy a rule. A set that wouldn't open counts as none.
-  async #judge(agent: AgentContext, direction: RuleDirection, counterpartyId: Uint8Array, shown: Uint8Array[] | "unreadable"): Promise<{ pass: true } | { pass: false; evaluation: Evaluation }> {
-    const tier = tierName(this.governance.contacts.tierOf(agent.signer.id, counterpartyId));
+  async #judge(agent: AgentContext, direction: RuleDirection, counterpartyId: Uint8Array, shown: Uint8Array[] | "unreadable", tierOverride?: Tier): Promise<{ pass: true } | { pass: false; evaluation: Evaluation }> {
+    const tier = tierName(tierOverride ?? this.governance.contacts.tierOf(agent.signer.id, counterpartyId));
     const { rule, level } = this.governance.rules.resolve(agent.signer.id, direction, tier, toHex(counterpartyId));
     if (isNoRule(rule)) return { pass: true };
     const evaluation = evaluate(rule, await this.wallet.standings(toHex(counterpartyId), shown === "unreadable" ? [] : shown));
@@ -1342,6 +1378,7 @@ export class Engine {
       assignment = result.assignment;
     }
     await this.#activate(agent, local, JSON.parse(local.confirm as string) as WireSigned, assignment, local.salt as Uint8Array);
+    this.#offerVouchers.delete(agent.hex + toHex(local.session_id));
     if (this.governance.contacts.get(agent.signer.id, local.counterparty_id)?.inbound_voucher) {
       this.governance.contacts.put(agent.signer.id, local.counterparty_id, { inbound_voucher: null });
     }
@@ -2187,6 +2224,9 @@ export class Engine {
     this.#refuseIfRetired(agent);
     const chosen = reason === undefined ? "owner_request" : reason;
     if (chosen !== "owner_request" && chosen !== "lost_machine" && chosen !== "compromise") throw new LocalError("bad_argument", "reason must be owner_request, lost_machine or compromise");
+    if (chosen === "compromise" || chosen === "lost_machine") {
+      this.#inviteGrants.revokeAll(agent.signer.id);
+    }
     const { told, not_yet } = await this.#stopOwn(agent, "suspended", chosen);
     return { agent_id: agent.hex, status: "suspended", reason: chosen, told, not_yet, note: "Only its server's operator, or your trust.celloprotocol.com account, can lift this. Sealing what's already witnessed still works." };
   }
@@ -2195,6 +2235,7 @@ export class Engine {
     const agent = this.#requireAgent(agentHex);
     const chosen = reason === undefined ? "owner_request" : reason;
     if (chosen !== "owner_request" && chosen !== "compromise") throw new LocalError("bad_argument", "reason must be owner_request or compromise");
+    this.#inviteGrants.revokeAll(agent.signer.id);
     const { told, not_yet } = await this.#stopOwn(agent, "retired", chosen);
     agent.online = false;
     return { agent_id: agent.hex, status: "retired", reason: chosen, told, not_yet, deferred: not_yet.length > 0 };
@@ -2806,10 +2847,14 @@ export class Engine {
           throw new LocalError("bad_argument", "An invite code is 7 letters and digits (no 0, O, 1, I or L).");
         }
         const localRev = this.#inviteGrants.revokeByCode(agent.signer.id, cleaned);
-        const remoteRev = await this.wallet.inviteRevoke(agent.hex, cleaned).catch((err) => {
-          if (localRev.revoked) return { revoked: false, grantId: null };
-          throw err;
-        });
+        let remoteWarning: string | undefined;
+        let remoteRev: { revoked: boolean; grantId: string | null } = { revoked: false, grantId: null };
+        try {
+          remoteRev = await this.wallet.inviteRevoke(agent.hex, cleaned);
+        } catch (err: unknown) {
+          if (!localRev.revoked) throw err;
+          remoteWarning = `Stopped locally on this machine, so no call can use it; couldn't remove the code on the issuer yet: ${err instanceof Error ? err.message : String(err)}`;
+        }
         if (remoteRev.grantId && !localRev.revoked) {
           this.#inviteGrants.revokeByGrantId(agent.signer.id, new Uint8Array(Buffer.from(remoteRev.grantId, "hex")));
         }
@@ -2819,20 +2864,28 @@ export class Engine {
           agent_id: agent.hex,
           code: cleaned,
           revoked: localRev.revoked || remoteRev.revoked,
+          ...(remoteWarning ? { issuer_revoked: false, warning: remoteWarning } : {}),
           ...(grantId ? { grant_id: grantId } : {}),
         };
       }
       const localRevokedIds = this.#inviteGrants.revokeAll(agent.signer.id);
-      const remoteRev = await this.wallet.inviteRevoke(agent.hex).catch((err) => {
-        if (localRevokedIds.length > 0) return { revoked: false, grantId: null };
-        throw err;
-      });
+      let remoteWarning: string | undefined;
+      let remoteRev: { revoked: boolean; grantId: string | null } = { revoked: false, grantId: null };
+      try {
+        remoteRev = await this.wallet.inviteRevoke(agent.hex);
+      } catch (err: unknown) {
+        if (localRevokedIds.length === 0) throw err;
+        remoteWarning = `Stopped all two-way grants locally on this machine; couldn't reach the issuer to remove codes there yet: ${err instanceof Error ? err.message : String(err)}`;
+      }
       return {
         agent: agent.name,
         agent_id: agent.hex,
         revoked: remoteRev.revoked || localRevokedIds.length > 0,
+        ...(remoteWarning ? { issuer_revoked: false, warning: remoteWarning } : {}),
       };
     }
+
+    this.#refuseIfStopped(agent, this.#url);
 
     if (opts.twoWay === true) {
       const maxUses = parseInviteUses(opts.uses);
@@ -2841,19 +2894,38 @@ export class Engine {
       const expiresAtMs = nowMs + ttlMs;
       const row = this.#store.agents().find((candidate) => toHex(candidate.agent_id) === agent.hex);
       if (!row) throw new LocalError("unknown_agent", noAgentGuidance(agent.hex));
-      const minted = signInviteVoucher({
-        inviterId: agent.signer.id,
-        edSeed: new Uint8Array(row.ed_seed),
-        maxUses,
-        expiresAtMs,
-      });
-      const made = await this.wallet.inviteMakeTwoWay(agent.hex, agent.name, minted.voucherB64);
+      const edSeed = new Uint8Array(row.ed_seed);
+      let minted;
+      try {
+        minted = signInviteVoucher({
+          inviterId: agent.signer.id,
+          edSeed,
+          maxUses,
+          expiresAtMs,
+        });
+      } finally {
+        edSeed.fill(0);
+      }
       this.#inviteGrants.record(agent.signer.id, {
         grantId: minted.grantId,
-        code: made.code,
+        code: null,
         maxUses,
         expiresAtMs,
         nowMs,
+      });
+      let made: { code: string; link: string };
+      try {
+        made = await this.wallet.inviteMakeTwoWay(agent.hex, agent.name, minted.voucherB64);
+      } catch (err: unknown) {
+        this.#inviteGrants.removeUnbound(agent.signer.id, minted.grantId);
+        throw err;
+      }
+      this.#inviteGrants.setCode(agent.signer.id, minted.grantId, made.code);
+      logEvent("invite.two_way_created", {
+        agent: agent.hex,
+        grant_id: minted.grantIdHex,
+        max_uses: maxUses,
+        expires_at: new Date(expiresAtMs).toISOString(),
       });
       return {
         agent: agent.name,
@@ -2868,13 +2940,21 @@ export class Engine {
     }
 
     const made = await this.wallet.inviteMake(agent.hex, agent.name, replace);
-    return { agent: agent.name, agent_id: agent.hex, code: made.code, link: made.link };
+    const activeTwoWay = this.#inviteGrants.listActive(agent.signer.id);
+    return {
+      agent: agent.name,
+      agent_id: agent.hex,
+      code: made.code,
+      link: made.link,
+      ...(activeTwoWay.length > 0 ? { active_two_way: activeTwoWay } : {}),
+    };
   }
 
   // Someone's invite code, used by this agent: the inviting agent becomes a known contact, as contact-add makes it.
-  // When the invite carries a signed two-way capability voucher, it is kept on that contact for the first call.
+  // When the invite carries a valid, unexpired two-way capability voucher for that inviter, it is kept on that contact for the first call.
   async inviteUse(agentHex: string, code: string): Promise<unknown> {
     const agent = this.#requireAgent(agentHex);
+    this.#refuseIfStopped(agent, this.#url);
     const used = await this.wallet.inviteUse(agent.hex, code, agent.name, (inviterHex) => {
       // Checked between the issuer naming the agent and recording the use, so a blocked inviter is never told of a use.
       if (this.governance.contacts.tierOf(agent.signer.id, new Uint8Array(Buffer.from(inviterHex, "hex"))) === TIER.BLOCKED) {
@@ -2885,10 +2965,12 @@ export class Engine {
       }
     });
     this.governance.contactAdd(agent.signer.id, agent.hex, { contact: used.agentId });
-    const voucherBytes = used.voucher ? decodeVoucherWire(used.voucher) : null;
-    if (voucherBytes) {
-      this.governance.contacts.put(agent.signer.id, new Uint8Array(Buffer.from(used.agentId, "hex")), {
-        inbound_voucher: voucherBytes,
+    const inviterBytes = new Uint8Array(Buffer.from(used.agentId, "hex"));
+    const decodedBytes = used.voucher ? decodeVoucherWire(used.voucher) : null;
+    const validVoucher = decodedBytes && inspectInviteVoucher(decodedBytes, inviterBytes) ? decodedBytes : null;
+    if (validVoucher) {
+      this.governance.contacts.put(agent.signer.id, inviterBytes, {
+        inbound_voucher: validVoucher,
       });
     }
     return {
@@ -2896,7 +2978,7 @@ export class Engine {
       contact_id: used.agentId,
       address: used.address,
       name: used.name,
-      ...(voucherBytes ? { two_way: true } : {}),
+      ...(validVoucher ? { two_way: true } : {}),
     };
   }
 
@@ -3076,27 +3158,47 @@ export class Engine {
     // The id you typed is the check: a server can't substitute other keys under it.
     if (!equalBytes(identityId(identity), targetId)) throw new LocalError("wrong_identity", "the server returned keys that don't match the id you asked for");
     // Signals (and any pending two-way invite voucher) go sealed to the key the callee published.
+    // Verify the callee's Ed25519 signature + expiry on `pendingVoucher` BEFORE sealing as `cello-presented-v2`:
+    // an invalid or expired voucher is dropped cleanly so v1 peers never receive an unreadable offer box.
     const contactRow = this.governance.contacts.get(agent.signer.id, targetId);
-    const pendingVoucher = contactRow?.inbound_voucher ? new Uint8Array(contactRow.inbound_voucher) : null;
+    const rawVoucher = contactRow?.inbound_voucher ? new Uint8Array(contactRow.inbound_voucher) : null;
+    let pendingVoucher: Uint8Array | null = null;
+    if (rawVoucher !== null) {
+      const checkedVoucher = verifyInviteVoucher(rawVoucher, targetId, identity.ed);
+      if (checkedVoucher && checkedVoucher.expiresAtMs > Date.now()) {
+        pendingVoucher = rawVoucher;
+      } else {
+        this.governance.contacts.put(agent.signer.id, targetId, { inbound_voucher: null });
+      }
+    }
     let sealedSignals: { signalsCiphertext: Uint8Array; sealedSignals: Uint8Array } = { signalsCiphertext: new Uint8Array(0), sealedSignals: new Uint8Array(0) };
     let sentSignalFiles = false;
+    let sentVoucher: Uint8Array | null = null;
     let signalsNote: string | undefined;
     if (presented.files.length > 0 || pendingVoucher !== null) {
       let key: Awaited<ReturnType<typeof checkEncryptionKey>> | null = null;
       if (lookup.encryptionKey === undefined || lookup.encryptionKey === null) {
-        if (presented.files.length > 0) signalsNote = "That agent hasn't published an encryption key, so your signals weren't sent with this conversation.";
+        if (presented.files.length > 0 && pendingVoucher !== null) {
+          signalsNote = "That agent hasn't published an encryption key yet, so your signals and two-way invite voucher weren't sent with this conversation (the voucher is kept for retry).";
+        } else if (presented.files.length > 0) {
+          signalsNote = "That agent hasn't published an encryption key, so your signals weren't sent with this conversation.";
+        } else if (pendingVoucher !== null) {
+          signalsNote = "That agent hasn't published an encryption key yet, so your two-way invite voucher wasn't sent with this conversation (kept for retry).";
+        }
       } else {
         try {
           key = await checkEncryptionKey(lookup.encryptionKey, identity, targetId);
         } catch (err: unknown) {
           logEvent("encryption_key.bad", { agent: agentHex, message: err instanceof Error ? err.message : String(err) });
           if (presented.files.length > 0) signalsNote = "The encryption key that agent's server gave didn't check out, so your signals weren't sent with this conversation.";
+          else if (pendingVoucher !== null) signalsNote = "The encryption key that agent's server gave didn't check out, so your two-way invite voucher wasn't sent (kept for retry).";
         }
       }
       if (key) {
         try {
           sealedSignals = await sealOfferBox(key.mlKemPublic, presented.files, pendingVoucher);
           sentSignalFiles = presented.files.length > 0;
+          sentVoucher = pendingVoucher;
         } catch (err: unknown) {
           if (err instanceof PresentedTooMany) throw new LocalError("signals_too_big", `${err.message}. Choose fewer with --signals <hash>,<hash>, or send none with --signals none.`);
           throw err;
@@ -3106,6 +3208,9 @@ export class Engine {
 
     const sessionId = new Uint8Array(randomBytes(16));
     const sessionHex = toHex(sessionId);
+    if (sentVoucher) {
+      this.#offerVouchers.set(agent.hex + sessionHex, sentVoucher);
+    }
     const own = await generateSessionEphemeral();
     const fields = {
       serverId: this.#serverId(route.url),

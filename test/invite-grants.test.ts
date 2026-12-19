@@ -54,8 +54,23 @@ test("admits single-use voucher once, is idempotent on repeat calls by the same 
       nowMs: now,
     });
 
-    // Jan arrives as unknown with valid voucher => promoted to KNOWN, remaining_uses 1 -> 0
+    // Jan arrives as unknown: canAdmitVoucher returns "promotable" WITHOUT mutating remaining_uses or contacts
     assert.equal(h.contacts.tierOf(h.inviter.id, jan.id), TIER.UNKNOWN);
+    assert.equal(
+      h.grants.canAdmitVoucher({
+        agentId: h.inviter.id,
+        edPublicKey: h.inviter.publicIdentity.ed,
+        callerId: jan.id,
+        voucherBytes: v.wireBytes,
+        contacts: h.contacts,
+        nowMs: now + 500,
+      }),
+      "promotable",
+    );
+    assert.equal(h.contacts.tierOf(h.inviter.id, jan.id), TIER.UNKNOWN);
+    assert.equal(h.grants.get(h.inviter.id, v.grantId)?.remaining_uses, 1);
+
+    // Jan admitted => promoted to KNOWN, remaining_uses 1 -> 0
     const first = h.grants.admitVoucher({
       agentId: h.inviter.id,
       edPublicKey: h.inviter.publicIdentity.ed,
@@ -232,5 +247,54 @@ test("contacts table upgrades existing SQLite DBs with inbound_voucher and clear
   } finally {
     store1.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("record + setCode normalizes codes, listActive surfaces live grants, and pruneExpired removes old expired rows", async () => {
+  const h = await makeHarness();
+  try {
+    const now = 1_800_000_000_000;
+    const oldV = signInviteVoucher({
+      inviterId: h.inviter.id,
+      edSeed: h.inviterSeeds.ed,
+      maxUses: 1,
+      expiresAtMs: now - 40 * 86_400_000,
+    });
+    h.grants.record(h.inviter.id, {
+      grantId: oldV.grantId,
+      code: "2345678",
+      maxUses: 1,
+      expiresAtMs: oldV.expiresAtMs,
+      nowMs: now - 41 * 86_400_000,
+    });
+
+    const liveV = signInviteVoucher({
+      inviterId: h.inviter.id,
+      edSeed: h.inviterSeeds.ed,
+      maxUses: 5,
+      expiresAtMs: now + 86_400_000,
+    });
+    h.grants.record(h.inviter.id, {
+      grantId: liveV.grantId,
+      code: null,
+      maxUses: 5,
+      expiresAtMs: liveV.expiresAtMs,
+      nowMs: now,
+    });
+    h.grants.setCode(h.inviter.id, liveV.grantId, "k7q-m4tx");
+
+    // Old expired row >31d ago was pruned on record()
+    assert.equal(h.grants.get(h.inviter.id, oldV.grantId), undefined);
+
+    const active = h.grants.listActive(h.inviter.id, now + 1_000);
+    assert.equal(active.length, 1);
+    assert.equal(active[0]?.code, "K7QM4TX");
+    assert.equal(active[0]?.remaining_uses, 5);
+
+    const rev = h.grants.revokeByCode(h.inviter.id, "k7q m4tx", now + 2_000);
+    assert.equal(rev.revoked, true);
+    assert.equal(h.grants.listActive(h.inviter.id, now + 3_000).length, 0);
+  } finally {
+    h.cleanup();
   }
 });

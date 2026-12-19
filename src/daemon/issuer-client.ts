@@ -178,14 +178,18 @@ export class IssuerClient {
   async inviteMake(agent: AgentKeys, name: string, replace: boolean): Promise<{ code: string; link: string }> {
     const answer = await this.#ask("invites", "invite_make", agent, { code: null, target: null, holder: null, holderSignal: null }, undefined, { name, replace });
     if (typeof answer["code"] !== "string" || typeof answer["link"] !== "string") throw new IssuerUnreachable(`${this.#base.origin} answered without an invite code`);
-    return { code: answer["code"], link: answer["link"] };
+    const cleaned = answer["code"].toUpperCase().replace(/[\s-]+/g, "");
+    if (!/^[2-9A-HJKMNP-Z]{7}$/.test(cleaned)) throw new IssuerUnreachable(`${this.#base.origin} answered with a malformed invite code`);
+    return { code: cleaned, link: answer["link"] };
   }
 
   // Registers a bounded two-way capability voucher signed by the agent's own Ed25519 key under a distinct 7-character code.
   async inviteMakeTwoWay(agent: AgentKeys, name: string, voucher: string): Promise<{ code: string; link: string }> {
     const answer = await this.#ask("invites", "invite_make", agent, { code: null, target: null, holder: null, holderSignal: null }, undefined, { name, voucher });
     if (typeof answer["code"] !== "string" || typeof answer["link"] !== "string") throw new IssuerUnreachable(`${this.#base.origin} answered without an invite code`);
-    return { code: answer["code"], link: answer["link"] };
+    const cleaned = answer["code"].toUpperCase().replace(/[\s-]+/g, "");
+    if (!/^[2-9A-HJKMNP-Z]{7}$/.test(cleaned)) throw new IssuerUnreachable(`${this.#base.origin} answered with a malformed invite code`);
+    return { code: cleaned, link: answer["link"] };
   }
 
   // Stops an invite code (a specific `code` when given, or the reusable 1-way code otherwise).

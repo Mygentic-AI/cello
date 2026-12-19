@@ -4,14 +4,17 @@ import { test } from "node:test";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { encodeCbor } from "../src/protocol/cbor.ts";
 import { equalBytes, toHex } from "../src/protocol/encode.ts";
-import { generateIdentitySeeds, signerFromSeeds } from "../src/protocol/identity.ts";
+import { CONTEXTS, generateIdentitySeeds, signerFromSeeds } from "../src/protocol/identity.ts";
 import { mlKemGenerateSeed, mlKemKeypairFromSeed } from "../src/protocol/ml-kem.ts";
 import { openFromKey } from "../src/protocol/presented-signals.ts";
 import { LocalError } from "../src/daemon/errors.ts";
 import {
   DEFAULT_TWO_WAY_TTL_MS,
   DEFAULT_TWO_WAY_USES,
+  MAX_TWO_WAY_TTL_MS,
+  VOUCHER_CONTEXT,
   decodeVoucherWire,
+  inspectInviteVoucher,
   openOfferBox,
   parseInviteTtl,
   parseInviteUses,
@@ -139,6 +142,47 @@ test("seals and opens offer boxes backward-compatibly without voucher and with v
     assert.ok(openedBoth.voucher && equalBytes(openedBoth.voucher, voucherBytes));
   }
 
-  // Wrong key returns "unreadable"
+  // Wrong key returns "unreadable", and malformed ciphertext lengths return "unreadable" without throwing PqCryptoError
   assert.equal(await openOfferBox([newSeed], both.signalsCiphertext, both.sealedSignals), "unreadable");
+  assert.equal(await openOfferBox([oldSeed], new Uint8Array(17), both.sealedSignals), "unreadable");
+  assert.equal(await openOfferBox([oldSeed], both.signalsCiphertext, new Uint8Array(0)), "unreadable");
+});
+
+test("voucher domain never collides with protocol CONTEXTS, enforces strict RFC 8032 (zip215:false), and inspects TTL with skew leeway", async () => {
+  assert.equal(Object.prototype.hasOwnProperty.call(CONTEXTS, VOUCHER_CONTEXT), false);
+
+  const inviterSeeds = generateIdentitySeeds();
+  const inviter = await signerFromSeeds(inviterSeeds);
+  const other = await signerFromSeeds(generateIdentitySeeds());
+  const now = 1_800_000_000_000;
+
+  // --ttl 30d minted when client clock is +30s ahead of server/peer clock still passes inspectInviteVoucher
+  const maxTtlMinted = signInviteVoucher({
+    inviterId: inviter.id,
+    edSeed: inviterSeeds.ed,
+    maxUses: 2,
+    expiresAtMs: now + 30_000 + MAX_TWO_WAY_TTL_MS,
+  });
+  assert.notEqual(inspectInviteVoucher(maxTtlMinted.wireBytes, inviter.id, now), null);
+  assert.equal(inspectInviteVoucher(maxTtlMinted.wireBytes, other.id, now), null);
+  assert.equal(inspectInviteVoucher(maxTtlMinted.wireBytes, inviter.id, maxTtlMinted.expiresAtMs), null);
+  assert.equal(inspectInviteVoucher(new Uint8Array([1, 2, 3]), inviter.id, now), null);
+
+  // Non-canonical scalar S + L (rejected under zip215:false, accepted under zip215:true)
+  const L = (1n << 252n) + 27742317777372353535851937790883648493n;
+  const payload = new Uint8Array(
+    encodeCbor(["cello-invite-voucher-v1", inviter.id, maxTtlMinted.grantId, "known", 2, BigInt(now + 60_000)]),
+  );
+  const domain = new TextEncoder().encode("cello-invite-voucher\0");
+  const framed = new Uint8Array(domain.length + payload.length);
+  framed.set(domain, 0);
+  framed.set(payload, domain.length);
+  const sig = ed25519.sign(framed, inviterSeeds.ed);
+  let s = 0n;
+  for (let i = 0; i < 32; i++) s |= BigInt(sig[32 + i] as number) << BigInt(8 * i);
+  const sPlusL = s + L;
+  const malleableSig = new Uint8Array(sig);
+  for (let i = 0; i < 32; i++) malleableSig[32 + i] = Number((sPlusL >> BigInt(8 * i)) & 0xffn);
+  const malleableWire = new Uint8Array(encodeCbor([payload, malleableSig]));
+  assert.equal(verifyInviteVoucher(malleableWire, inviter.id, inviter.publicIdentity.ed), null);
 });

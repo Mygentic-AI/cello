@@ -40,6 +40,23 @@ export interface InviteGrantRow {
   created_at: number;
 }
 
+const PRUNE_GRACE_MS = 31 * 24 * 60 * 60 * 1000; // Prune expired grants 31d after expiry
+
+function normalizeCode(code: string | null): string | null {
+  if (code === null) return null;
+  const cleaned = code.toUpperCase().replace(/[\s-]+/g, "");
+  return /^[2-9A-HJKMNP-Z]{7}$/.test(cleaned) ? cleaned : null;
+}
+
+export interface ActiveInviteGrantView {
+  grant_id: string;
+  code: string | null;
+  max_uses: number;
+  remaining_uses: number;
+  expires_at: string;
+  created_at: string;
+}
+
 export class InviteGrants {
   readonly #store: Store;
 
@@ -54,6 +71,30 @@ export class InviteGrants {
       .get(agentId, grantId) as InviteGrantRow | undefined;
   }
 
+  pruneExpired(nowMs = Date.now()): void {
+    this.#store
+      .prepare("DELETE FROM invite_grants WHERE expires_at <= ?")
+      .run(nowMs - PRUNE_GRACE_MS);
+  }
+
+  listActive(agentId: Uint8Array, nowMs = Date.now()): ActiveInviteGrantView[] {
+    const rows = this.#store
+      .prepare(
+        `SELECT * FROM invite_grants
+         WHERE agent_id = ? AND revoked_at IS NULL AND expires_at > ? AND remaining_uses > 0
+         ORDER BY created_at DESC`,
+      )
+      .all(agentId, nowMs) as InviteGrantRow[];
+    return rows.map((r) => ({
+      grant_id: toHex(new Uint8Array(r.grant_id)),
+      code: r.code,
+      max_uses: r.max_uses,
+      remaining_uses: r.remaining_uses,
+      expires_at: new Date(r.expires_at).toISOString(),
+      created_at: new Date(r.created_at).toISOString(),
+    }));
+  }
+
   record(
     agentId: Uint8Array,
     grant: {
@@ -65,19 +106,29 @@ export class InviteGrants {
     },
   ): void {
     const now = grant.nowMs ?? Date.now();
+    this.pruneExpired(now);
+    const normalized = normalizeCode(grant.code);
     this.#store
       .prepare(
         `INSERT INTO invite_grants (agent_id, grant_id, code, max_uses, remaining_uses, expires_at, revoked_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
          ON CONFLICT (agent_id, grant_id) DO UPDATE SET code = COALESCE(excluded.code, invite_grants.code)`,
       )
-      .run(agentId, grant.grantId, grant.code, grant.maxUses, grant.maxUses, grant.expiresAtMs, now);
+      .run(agentId, grant.grantId, normalized, grant.maxUses, grant.maxUses, grant.expiresAtMs, now);
   }
 
   setCode(agentId: Uint8Array, grantId: Uint8Array, code: string): void {
+    const normalized = normalizeCode(code);
+    if (!normalized) return;
     this.#store
       .prepare("UPDATE invite_grants SET code = ? WHERE agent_id = ? AND grant_id = ?")
-      .run(code, agentId, grantId);
+      .run(normalized, agentId, grantId);
+  }
+
+  removeUnbound(agentId: Uint8Array, grantId: Uint8Array): void {
+    this.#store
+      .prepare("DELETE FROM invite_grants WHERE agent_id = ? AND grant_id = ? AND code IS NULL")
+      .run(agentId, grantId);
   }
 
   revokeByCode(
@@ -85,7 +136,8 @@ export class InviteGrants {
     code: string,
     nowMs = Date.now(),
   ): { revoked: boolean; grantIdHex: string | null } {
-    const normalized = code.toUpperCase().replace(/[\s-]+/g, "");
+    const normalized = normalizeCode(code);
+    if (!normalized) return { revoked: false, grantIdHex: null };
     const row = this.#store
       .prepare("SELECT grant_id, revoked_at FROM invite_grants WHERE agent_id = ? AND code = ?")
       .get(agentId, normalized) as { grant_id: Uint8Array; revoked_at: number | null } | undefined;
@@ -120,6 +172,39 @@ export class InviteGrants {
     const ids = active.map((r) => toHex(new Uint8Array(r.grant_id)));
     for (const id of ids) logEvent("invite.grant_revoked", { agent: toHex(agentId), grant_id: id });
     return ids;
+  }
+
+  /**
+   * Read-only preflight check before `governance.admit` and inbound signal-rule evaluation.
+   * Never mutates `remaining_uses` or `contacts`, so a session refused by `known` bounds or `signal_rules`
+   * never burns a voucher slot or leaves an unauthorized `known` contact row behind.
+   */
+  canAdmitVoucher(opts: {
+    agentId: Uint8Array;
+    edPublicKey: Uint8Array;
+    callerId: Uint8Array;
+    voucherBytes: Uint8Array;
+    contacts: Contacts;
+    nowMs?: number;
+  }): "promotable" | "already_known" | "rejected" {
+    const now = opts.nowMs ?? Date.now();
+    const verified = verifyInviteVoucher(opts.voucherBytes, opts.agentId, opts.edPublicKey);
+    if (!verified || verified.tier !== "known" || verified.expiresAtMs <= now) {
+      return "rejected";
+    }
+    const currentTier = opts.contacts.tierOf(opts.agentId, opts.callerId);
+    if (currentTier === TIER.BLOCKED) return "rejected";
+    const row = this.get(opts.agentId, verified.grantId);
+    if (!row || row.revoked_at !== null || row.expires_at <= now) {
+      return "rejected";
+    }
+    if (currentTier >= TIER.KNOWN) return "already_known";
+    const alreadySpent = this.#store
+      .prepare("SELECT 1 FROM invite_grant_redemptions WHERE agent_id = ? AND grant_id = ? AND caller_id = ?")
+      .get(opts.agentId, verified.grantId, opts.callerId);
+    if (alreadySpent) return "rejected";
+    if (row.remaining_uses <= 0) return "rejected";
+    return "promotable";
   }
 
   /**

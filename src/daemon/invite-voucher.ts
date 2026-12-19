@@ -11,18 +11,24 @@ import {
   PresentedTooMany,
   sealToKey,
 } from "../protocol/presented-signals.ts";
+import { ML_KEM_CIPHERTEXT_BYTES } from "../protocol/ml-kem.ts";
 import { assertFlat } from "../protocol/structures.ts";
 import { LocalError } from "./errors.ts";
 
+// Domain-separated Ed25519 context ("cello-invite-voucher\0"), distinct from every entry in protocol/identity.ts CONTEXTS.
+// Vouchers intentionally use a single Ed25519 signature (~155 bytes wire) so they fit comfortably alongside 8 PQ signals
+// inside the 64 KB ML-KEM-768 offer box, and are always cross-checked against a live 128-bit `grant_id` row in local SQLCipher.
+export const VOUCHER_CONTEXT = "cello-invite-voucher";
 export const VOUCHER_TAG = "cello-invite-voucher-v1";
 export const PRESENTED_VOUCHER_LABEL = "cello-presented-v2";
-const VOUCHER_DOMAIN = new TextEncoder().encode("cello-invite-voucher\0");
+const VOUCHER_DOMAIN = new TextEncoder().encode(`${VOUCHER_CONTEXT}\0`);
 
 export const DEFAULT_TWO_WAY_USES = 1;
 export const MAX_TWO_WAY_USES = 100;
 export const MIN_TWO_WAY_TTL_MS = 60 * 1000; // 1 minute
 export const DEFAULT_TWO_WAY_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const MAX_TWO_WAY_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const VOUCHER_CLOCK_SKEW_MS = 60 * 1000; // 60s skew leeway on 30d ceiling
 
 const MAX_VOUCHER_WIRE_BYTES = 512;
 const MAX_VOUCHER_PAYLOAD_BYTES = 256;
@@ -129,6 +135,65 @@ export function decodeVoucherWire(voucherB64: unknown): Uint8Array | null {
   return bytes;
 }
 
+function parseVoucherPayload(
+  payloadBytes: Uint8Array,
+  expectedInviterId: Uint8Array,
+): VerifiedInviteVoucher | null {
+  assertFlat(payloadBytes, 6);
+  const items = decodeCbor(payloadBytes) as unknown[];
+  if (items[0] !== VOUCHER_TAG) return null;
+  const inviterId = items[1];
+  const grantId = items[2];
+  const tier = items[3];
+  const maxUses = safePositiveInt(items[4]);
+  const expiresAtMs = safePositiveInt(items[5]);
+  if (!(inviterId instanceof Uint8Array) || inviterId.length !== 32) return null;
+  if (!equalBytes(new Uint8Array(inviterId), expectedInviterId)) return null;
+  if (!(grantId instanceof Uint8Array) || grantId.length !== 16) return null;
+  // Hard guard: never accept any tier other than "known".
+  if (tier !== "known") return null;
+  if (maxUses === null || maxUses < 1 || maxUses > MAX_TWO_WAY_USES) return null;
+  if (expiresAtMs === null) return null;
+
+  const cleanGrant = new Uint8Array(grantId);
+  return {
+    inviterId: new Uint8Array(inviterId),
+    grantId: cleanGrant,
+    grantIdHex: toHex(cleanGrant),
+    tier: "known",
+    maxUses,
+    expiresAtMs,
+  };
+}
+
+/**
+ * Inspects a received voucher wire blob on the invitee side (before the inviter's Ed25519 public key is known),
+ * ensuring well-formed CBOR, matching `expectedInviterId`, `"known"` tier, valid `maxUses`, and unexpired TTL bounds.
+ */
+export function inspectInviteVoucher(
+  wireBytes: Uint8Array,
+  expectedInviterId: Uint8Array,
+  nowMs = Date.now(),
+): VerifiedInviteVoucher | null {
+  try {
+    if (wireBytes.length === 0 || wireBytes.length > MAX_VOUCHER_WIRE_BYTES) return null;
+    assertFlat(wireBytes, 2);
+    const outer = decodeCbor(wireBytes) as unknown[];
+    const payload = outer[0];
+    const sig = outer[1];
+    if (!(payload instanceof Uint8Array) || !(sig instanceof Uint8Array)) return null;
+    if (payload.length === 0 || payload.length > MAX_VOUCHER_PAYLOAD_BYTES || sig.length !== 64) return null;
+    const parsed = parseVoucherPayload(new Uint8Array(payload), expectedInviterId);
+    if (!parsed) return null;
+    if (parsed.expiresAtMs <= nowMs || parsed.expiresAtMs > nowMs + MAX_TWO_WAY_TTL_MS + VOUCHER_CLOCK_SKEW_MS) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export function verifyInviteVoucher(
   wireBytes: Uint8Array,
   expectedInviterId: Uint8Array,
@@ -148,33 +213,9 @@ export function verifyInviteVoucher(
     const framed = new Uint8Array(VOUCHER_DOMAIN.length + payloadBytes.length);
     framed.set(VOUCHER_DOMAIN, 0);
     framed.set(payloadBytes, VOUCHER_DOMAIN.length);
-    if (!ed25519.verify(sigBytes, framed, inviterEdPublic)) return null;
+    if (!ed25519.verify(sigBytes, framed, inviterEdPublic, { zip215: false })) return null;
 
-    assertFlat(payloadBytes, 6);
-    const items = decodeCbor(payloadBytes) as unknown[];
-    if (items[0] !== VOUCHER_TAG) return null;
-    const inviterId = items[1];
-    const grantId = items[2];
-    const tier = items[3];
-    const maxUses = safePositiveInt(items[4]);
-    const expiresAtMs = safePositiveInt(items[5]);
-    if (!(inviterId instanceof Uint8Array) || inviterId.length !== 32) return null;
-    if (!equalBytes(new Uint8Array(inviterId), expectedInviterId)) return null;
-    if (!(grantId instanceof Uint8Array) || grantId.length !== 16) return null;
-    // Hard guard: never accept any tier other than "known".
-    if (tier !== "known") return null;
-    if (maxUses === null || maxUses < 1 || maxUses > MAX_TWO_WAY_USES) return null;
-    if (expiresAtMs === null) return null;
-
-    const cleanGrant = new Uint8Array(grantId);
-    return {
-      inviterId: new Uint8Array(inviterId),
-      grantId: cleanGrant,
-      grantIdHex: toHex(cleanGrant),
-      tier: "known",
-      maxUses,
-      expiresAtMs,
-    };
+    return parseVoucherPayload(payloadBytes, expectedInviterId);
   } catch {
     return null;
   }
@@ -242,6 +283,9 @@ export async function openOfferBox(
 ): Promise<{ files: Uint8Array[]; voucher: Uint8Array | null } | "unreadable"> {
   if (signalsCiphertext.length === 0 && sealedSignals.length === 0) {
     return { files: [], voucher: null };
+  }
+  if (signalsCiphertext.length !== ML_KEM_CIPHERTEXT_BYTES || sealedSignals.length === 0) {
+    return "unreadable";
   }
   for (const seed of mlKemSeeds) {
     const sharedSecret = await mlKemDecapsulate(seed, signalsCiphertext);
