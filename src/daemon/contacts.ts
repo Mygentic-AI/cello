@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS contacts (
   last_offered_moniker TEXT,
   away_message TEXT,
   provenance TEXT,
+  inbound_voucher BLOB,
   added_at   INTEGER NOT NULL,
   PRIMARY KEY (agent_id, contact_id)
 );
@@ -32,6 +33,7 @@ export interface ContactRow {
   last_offered_moniker: string | null;
   away_message: string | null;
   provenance: string | null;
+  inbound_voucher: Uint8Array | null;
   added_at: number;
 }
 
@@ -41,6 +43,10 @@ export class Contacts {
   constructor(store: Store) {
     this.#store = store;
     store.exec(SCHEMA);
+    const cols = store.prepare("PRAGMA table_info(contacts)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "inbound_voucher")) {
+      store.exec("ALTER TABLE contacts ADD COLUMN inbound_voucher BLOB");
+    }
   }
 
   get(agentId: Uint8Array, contactId: Uint8Array): ContactRow | undefined {
@@ -57,7 +63,11 @@ export class Contacts {
   }
 
   // A set of named columns on one contact's row, made if there's none yet. A new row is a stranger unless the update says otherwise.
-  put(agentId: Uint8Array, contactId: Uint8Array, update: Partial<Pick<ContactRow, "tier" | "moniker" | "last_offered_moniker" | "away_message" | "provenance">>): void {
+  put(
+    agentId: Uint8Array,
+    contactId: Uint8Array,
+    update: Partial<Pick<ContactRow, "tier" | "moniker" | "last_offered_moniker" | "away_message" | "provenance" | "inbound_voucher">>,
+  ): void {
     const keys = Object.keys(update) as (keyof typeof update)[];
     const columns = ["agent_id", "contact_id", "added_at", ...(keys.includes("tier") ? [] : ["tier"]), ...keys];
     const values = [agentId, contactId, Date.now(), ...(keys.includes("tier") ? [] : [TIER.UNKNOWN]), ...keys.map((k) => update[k])];
