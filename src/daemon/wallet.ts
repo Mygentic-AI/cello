@@ -439,16 +439,25 @@ export class Wallet {
     }
   }
 
-  async inviteRevoke(agentHex: string): Promise<boolean> {
+  async inviteMakeTwoWay(agentHex: string, name: string, voucher: string): Promise<{ code: string; link: string }> {
     try {
-      return await this.#client().inviteRevoke(this.#hooks.keys(agentHex));
+      return await this.#client().inviteMakeTwoWay(this.#hooks.keys(agentHex), name, voucher);
+    } catch (err: unknown) {
+      if (err instanceof LocalError) throw err;
+      throw this.#plain(err, "create the two-way invite code");
+    }
+  }
+
+  async inviteRevoke(agentHex: string, code?: string): Promise<{ revoked: boolean; grantId: string | null }> {
+    try {
+      return await this.#client().inviteRevoke(this.#hooks.keys(agentHex), code);
     } catch (err: unknown) {
       if (err instanceof LocalError) throw err;
       throw this.#plain(err, "stop the invite code");
     }
   }
 
-  async inviteUse(agentHex: string, code: string, name: string, before: (inviterHex: string) => void): Promise<{ agentId: string; address: string; name: string }> {
+  async inviteUse(agentHex: string, code: string, name: string, before: (inviterHex: string) => void): Promise<{ agentId: string; address: string; name: string; voucher: string | null }> {
     try {
       return await this.#client().inviteUse(this.#hooks.keys(agentHex), code, name, before);
     } catch (err: unknown) {

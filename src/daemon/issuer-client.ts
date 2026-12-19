@@ -181,17 +181,27 @@ export class IssuerClient {
     return { code: answer["code"], link: answer["link"] };
   }
 
-  // Stops this agent's invite code, with no new one. Answers whether there was one.
-  async inviteRevoke(agent: AgentKeys): Promise<boolean> {
-    const answer = await this.#ask("invites", "invite_make", agent, { code: null, target: null, holder: null, holderSignal: null }, undefined, { revoke: true });
-    return answer["revoked"] === true;
+  // Registers a bounded two-way capability voucher signed by the agent's own Ed25519 key under a distinct 7-character code.
+  async inviteMakeTwoWay(agent: AgentKeys, name: string, voucher: string): Promise<{ code: string; link: string }> {
+    const answer = await this.#ask("invites", "invite_make", agent, { code: null, target: null, holder: null, holderSignal: null }, undefined, { name, voucher });
+    if (typeof answer["code"] !== "string" || typeof answer["link"] !== "string") throw new IssuerUnreachable(`${this.#base.origin} answered without an invite code`);
+    return { code: answer["code"], link: answer["link"] };
+  }
+
+  // Stops an invite code (a specific `code` when given, or the reusable 1-way code otherwise).
+  async inviteRevoke(agent: AgentKeys, code?: string): Promise<{ revoked: boolean; grantId: string | null }> {
+    const answer = await this.#ask("invites", "invite_make", agent, { code: null, target: null, holder: null, holderSignal: null }, undefined, { revoke: true, ...(code !== undefined ? { code } : {}) });
+    return {
+      revoked: answer["revoked"] === true,
+      grantId: typeof answer["grant_id"] === "string" && /^[0-9a-f]{32}$/.test(answer["grant_id"]) ? answer["grant_id"] : null,
+    };
   }
 
   // Using someone's invite code: the issuer records it (the inviter is told once) and answers with the inviting agent, which the
   // caller adds as a contact. The code goes inside the signed request.
   // `before` runs once the public lookup has named the inviting agent, and before the signed use, which the issuer records and
   // tells the inviter about. It may refuse (a blocked inviter), and then nothing is recorded anywhere.
-  async inviteUse(agent: AgentKeys, code: string, name: string, before: (inviterHex: string) => void = () => undefined): Promise<{ agentId: string; address: string; name: string }> {
+  async inviteUse(agent: AgentKeys, code: string, name: string, before: (inviterHex: string) => void = () => undefined): Promise<{ agentId: string; address: string; name: string; voucher: string | null }> {
     const looked = await this.#lookupInvite(code);
     before(looked);
     const answer = await this.#ask("invites/use", "invite_use", agent, { code, target: null, holder: null, holderSignal: null }, undefined, { name });
@@ -202,7 +212,8 @@ export class IssuerClient {
     // hello, and the signals that go with it, at anyone else.
     if (address.slice(0, address.includes("@") ? address.indexOf("@") : address.length).toLowerCase() !== id) throw new IssuerUnreachable(`${this.#base.origin} answered with an address for a different agent than the one it named`);
     // A self-declared name is shown on a terminal: no control characters, and no longer than a name can be.
-    return { agentId: id, address, name: inviter.replace(/\p{Cc}/gu, " ").slice(0, 64) };
+    const voucher = typeof answer["voucher"] === "string" && answer["voucher"].length <= 1024 ? answer["voucher"] : null;
+    return { agentId: id, address, name: inviter.replace(/\p{Cc}/gu, " ").slice(0, 64), voucher };
   }
 
   // The public lookup: the agent a code stands for. A code it doesn't know or that has run out is the issuer's refusal.

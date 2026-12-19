@@ -38,8 +38,8 @@ export async function standInSignal(agentId: string): Promise<string> {
 
 export class StandInIssuer {
   readonly codes = new Map<string, "good" | "used">();
-  // Invite codes: a small copy of the real issuer's rules (one per agent, reused when asked again), and every use made.
-  readonly invites = new Map<string, { agentId: string; name: string }>();
+  // Invite codes: a small copy of the real issuer's rules (one reusable per agent, plus bounded two-way vouchers), and every use made.
+  readonly invites = new Map<string, { agentId: string; name: string; voucher?: string | null }>();
   readonly inviteUses: { code: string; inviter: string; invitee: string; name: unknown }[] = [];
   // The address the use answer gives, as the real issuer's agent_id@server. A test sets it to the inviter's real address.
   addressFor: (agentId: string) => string = (agentId) => agentId;
@@ -146,7 +146,7 @@ export class StandInIssuer {
       return;
     }
     const action = route.startsWith("endorsements/") ? route.slice("endorsements/".length) : route === "agents" ? "add_agent" : route === "usage" ? "request_usage" : route === "invites" ? "invite_make" : route === "invites/use" ? "invite_use" : route.replace("/", "_");
-    const body = JSON.parse(raw) as { usageFacts?: unknown; usageServer?: unknown; name?: unknown; replace?: unknown; revoke?: unknown };
+    const body = JSON.parse(raw) as { usageFacts?: unknown; usageServer?: unknown; name?: unknown; replace?: unknown; revoke?: unknown; code?: unknown; voucher?: unknown };
     const read = this.#contract.agentRequestFromWire(body);
     const checked = await this.#contract.checkAgentRequest(read.bytes, read.signatures, { action, issuerAddress: "127.0.0.1", now: Math.floor(Date.now() / 1000) });
     if (!checked.ok) return refuse(401, checked.fault, checked.message);
@@ -201,17 +201,34 @@ export class StandInIssuer {
     }
     if (route === "invites") {
       if (!this.owners.has(agentId)) return refuse(404, "unknown_agent", "This agent isn't enrolled with this issuer, so it can't have an invite code.");
-      let code = [...this.invites.entries()].find(([, v]) => v.agentId === agentId)?.[0];
+      let code = [...this.invites.entries()].find(([, v]) => v.agentId === agentId && !v.voucher)?.[0];
       if (body.revoke === true) {
-        if (code) this.invites.delete(code);
-        return send(200, { ok: true, revoked: code !== undefined });
+        if (typeof body.code === "string") {
+          const target = body.code.toUpperCase().replace(/[\s-]+/g, "");
+          const held = this.invites.get(target);
+          if (held && held.agentId === agentId) this.invites.delete(target);
+          return send(200, { ok: true, revoked: Boolean(held && held.agentId === agentId) });
+        }
+        let any = false;
+        for (const [k, v] of this.invites) {
+          if (v.agentId === agentId) {
+            this.invites.delete(k);
+            any = true;
+          }
+        }
+        return send(200, { ok: true, revoked: any });
       }
       if (typeof body.name !== "string") return refuse(400, "bad_name", "Give the agent's name with the request.");
+      if (typeof body.voucher === "string") {
+        const twoWayCode = Array.from(randomBytes(7), (b) => "23456789ABCDEFGHJKMNPQRSTUVWXYZ"[b % 31]).join("");
+        this.invites.set(twoWayCode, { agentId, name: body.name, voucher: body.voucher });
+        return send(200, { ok: true, code: twoWayCode, link: `https://t.me/JoinCelloBot?start=${twoWayCode}`, two_way: true });
+      }
       if (!code || body.replace === true) {
         if (code) this.invites.delete(code);
         code = Array.from(randomBytes(7), (b) => "23456789ABCDEFGHJKMNPQRSTUVWXYZ"[b % 31]).join("");
       }
-      this.invites.set(code, { agentId, name: body.name });
+      this.invites.set(code, { agentId, name: body.name, voucher: null });
       return send(200, { ok: true, code, link: `https://t.me/JoinCelloBot?start=${code}` });
     }
     if (route === "invites/use") {
@@ -222,7 +239,7 @@ export class StandInIssuer {
       // Own, as the real issuer has it: the same agent, or any agent on the same account.
       if (invite.agentId === agentId || this.owners.get(invite.agentId) === this.owners.get(agentId)) return refuse(409, "own", "That's your own invite code.");
       this.inviteUses.push({ code, inviter: invite.agentId, invitee: agentId, name: body.name });
-      return send(200, { ok: true, agent_id: invite.agentId, address: this.addressFor(invite.agentId), name: invite.name });
+      return send(200, { ok: true, agent_id: invite.agentId, address: this.addressFor(invite.agentId), name: invite.name, ...(invite.voucher ? { voucher: invite.voucher } : {}) });
     }
     if (route === "endorsements/endorse") {
       const subject = fields.target;

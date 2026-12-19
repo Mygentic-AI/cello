@@ -295,13 +295,17 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "invite",
     group: "Contacts",
-    summary: "Get an agent's invite code and link to give someone. --new replaces it, and --revoke stops it.",
+    summary: "Get an agent's invite code and link to give someone. --two-way mints a bounded reciprocal pass, --new replaces it, and --revoke stops it.",
     scoped: true,
     acts: false,
-    description: "Get this agent's invite code, and a link that carries it. Whoever uses it, at signup or later, gets this agent in their contacts. It puts nobody in yours. Asking again gives the same code; --new replaces it; --revoke stops it.",
+    description: "Get this agent's invite code, and a link that carries it. Default is a reusable 1-way code (puts this agent in their contacts, nobody in yours; --new replaces it). With --two-way, mints a bounded capability voucher (--uses N, default 1; --ttl <duration>, default 7d) so the invitee's first call promotes them to known even when unknown is shut. --revoke [code] stops a specific code or all active invites.",
     params: [
-      { name: "new", kind: "boolean", description: "Replace the code, so the old one stops working." },
-      { name: "revoke", kind: "boolean", description: "Stop the code, with no new one." },
+      { name: "code", kind: "string", positional: true, description: "Optional 7-character code to revoke when --revoke is set." },
+      { name: "new", kind: "boolean", description: "Replace the reusable 1-way code, so the old one stops working." },
+      { name: "revoke", kind: "boolean", description: "Stop an invite code (give code to revoke one, or omit to revoke all)." },
+      { name: "two_way", kind: "boolean", description: "Mint a bounded reciprocal invite (--two-way) that promotes the caller to known on their first call." },
+      { name: "uses", kind: "number", description: "Max distinct callers for --two-way (1 to 100, default 1)." },
+      { name: "ttl", kind: "string", description: "Expiry duration for --two-way, e.g. 30m, 24h, 7d (1m to 30d, default 7d)." },
     ],
   },
   {

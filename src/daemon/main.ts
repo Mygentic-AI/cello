@@ -400,9 +400,19 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       return engine.createAgent(text(params, "name"));
     case "enroll_agent":
       return engine.enrollAgent(optionalText(params, "name"), optionalText(params, "code"), optionalText(params, "email_code"));
-    case "invite":
-      if (params["new"] === true && params["revoke"] === true) throw new LocalError("bad_argument", "Give --new or --revoke, not both.");
-      return engine.inviteMake(engine.resolveAgent(text(params, "agent")), params["new"] === true, params["revoke"] === true);
+    case "invite": {
+      const replace = params["new"] === true;
+      const revoke = params["revoke"] === true;
+      const twoWay = params["two_way"] === true;
+      const code = optionalText(params, "code");
+      const uses = params["uses"];
+      const ttl = optionalText(params, "ttl");
+      if (replace && revoke) throw new LocalError("bad_argument", "Give --new or --revoke, not both.");
+      if (twoWay && (replace || revoke)) throw new LocalError("bad_argument", "Give --two-way on its own, without --new or --revoke.");
+      if (!twoWay && (uses !== undefined || ttl !== undefined)) throw new LocalError("bad_argument", "--uses and --ttl apply only with --two-way.");
+      if (!revoke && code !== undefined) throw new LocalError("bad_argument", "Give a code only with --revoke: cello invite --revoke <code>");
+      return engine.inviteMake(engine.resolveAgent(text(params, "agent")), replace, revoke, { code, twoWay, uses, ttl });
+    }
     case "invite_use":
       return engine.inviteUse(engine.resolveAgent(text(params, "agent")), text(params, "code"));
     case "enroll_start":

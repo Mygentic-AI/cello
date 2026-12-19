@@ -79,7 +79,9 @@ import { SHIPPED_ISSUER_LIST } from "../shipped-issuer-list.ts";
 import { type Collected, HOW_TO_GET_A_CODE, Wallet } from "./wallet.ts";
 import { BadIssuerUrl, IssuerClient, IssuerRefused, IssuerUnreachable, parseIssuerUrl } from "./issuer-client.ts";
 import { EncryptionKeys, PresentedStore, ensurePresentedSchema } from "./presented.ts";
-import { MAX_PRESENTED_SIGNALS, PresentedTooMany, checkEncryptionKey, openFromKey, openUnderSession, sealToKey, sealUnderSession } from "../protocol/presented-signals.ts";
+import { MAX_PRESENTED_SIGNALS, PresentedTooMany, checkEncryptionKey, openUnderSession, sealUnderSession } from "../protocol/presented-signals.ts";
+import { InviteGrants } from "./invite-grants.ts";
+import { decodeVoucherWire, openOfferBox, parseInviteTtl, parseInviteUses, sealOfferBox, signInviteVoucher } from "./invite-voucher.ts";
 import type { ChannelHost } from "./channels.ts";
 import type { NotifierHost } from "./notifiers.ts";
 import { PlainTextServer, formatAddress, parseAddress, serverUrlFrom } from "./address.ts";
@@ -334,6 +336,7 @@ export class Engine {
   readonly wallet: Wallet;
   readonly #keys: EncryptionKeys;
   readonly #presented: PresentedStore;
+  readonly #inviteGrants: InviteGrants;
   readonly #keyBusy = new Set<string>();
   readonly #issuerOutboxBusy = new Set<string>();
   readonly #away: Away;
@@ -350,6 +353,7 @@ export class Engine {
     ensurePresentedSchema(store);
     this.#keys = new EncryptionKeys(store);
     this.#presented = new PresentedStore(store);
+    this.#inviteGrants = new InviteGrants(store);
     this.wallet = new Wallet(store, {
       keys: (agentHex) => {
         const row = store.agents().find((candidate) => toHex(candidate.agent_id) === agentHex);
@@ -1118,6 +1122,9 @@ export class Engine {
     sharedSecret.fill(0);
     const sentence = refusalSentence(opened);
     this.#store.updateSession(agent.signer.id, local.session_id, { state: "closed", fault: "refused", x25519_secret: null, mlkem_seed: null });
+    if (this.governance.contacts.get(agent.signer.id, local.counterparty_id)?.inbound_voucher) {
+      this.governance.contacts.put(agent.signer.id, local.counterparty_id, { inbound_voucher: null });
+    }
     const sessionHex = toHex(local.session_id);
     this.#refusals.set(agent.hex + sessionHex, sentence);
     logEvent("session.was_refused", { agent: agent.hex, session: sessionHex });
@@ -1137,9 +1144,11 @@ export class Engine {
       logEvent("session.offer_expired", { session: toHex(fields.sessionId) });
       return;
     }
-    // The caller's signals are opened before anything is decided, so a decision can look at them. A set that won't open is noted as that, not as none.
-    const theirs = await openFromKey(this.#keys.seeds(agent.signer.id), fields.signalsCiphertext, fields.sealedSignals);
-    const accept = await this.#lane(agent.hex, "gate", () => this.#admitOffer(agent, wire, offer, theirs));
+    // The caller's signals (and any bounded capability voucher) are opened before anything is decided, so a decision can look at them.
+    const opened = await openOfferBox(this.#keys.seeds(agent.signer.id), fields.signalsCiphertext, fields.sealedSignals);
+    const theirs = opened === "unreadable" ? "unreadable" : opened.files;
+    const voucher = opened === "unreadable" ? null : opened.voucher;
+    const accept = await this.#lane(agent.hex, "gate", () => this.#admitOffer(agent, wire, offer, theirs, voucher));
     if (!accept) return;
     try {
       await this.#link.call("session.accept", { agent: toB64(agent.signer.id), sessionId: toB64(fields.sessionId), accept });
@@ -1158,10 +1167,19 @@ export class Engine {
   }
 
   // Tier first, before any key material exists. The new session is on disk when this returns, so the next call counts it.
-  async #admitOffer(agent: AgentContext, wire: SessionOnWire, offer: Signed<OfferFields>, theirs: Uint8Array[] | "unreadable"): Promise<WireSigned | undefined> {
+  async #admitOffer(agent: AgentContext, wire: SessionOnWire, offer: Signed<OfferFields>, theirs: Uint8Array[] | "unreadable", voucher: Uint8Array | null = null): Promise<WireSigned | undefined> {
     const { fields } = offer;
     // A stopped agent's tiers don't get a say, and a refused knock isn't counted against the caller.
     this.#refuseIfStopped(agent, this.#url);
+    if (voucher) {
+      this.#inviteGrants.admitVoucher({
+        agentId: agent.signer.id,
+        edPublicKey: agent.signer.publicIdentity.ed,
+        callerId: fields.callerId,
+        voucherBytes: voucher,
+        contacts: this.governance.contacts,
+      });
+    }
     const refusal = this.governance.admit(agent.signer.id, fields.callerId);
     if (refusal) {
       await this.#refuseOffer(agent, offer, refusal);
@@ -1324,6 +1342,9 @@ export class Engine {
       assignment = result.assignment;
     }
     await this.#activate(agent, local, JSON.parse(local.confirm as string) as WireSigned, assignment, local.salt as Uint8Array);
+    if (this.governance.contacts.get(agent.signer.id, local.counterparty_id)?.inbound_voucher) {
+      this.governance.contacts.put(agent.signer.id, local.counterparty_id, { inbound_voucher: null });
+    }
   }
 
   async #finishAsCallee(agent: AgentContext, local: SessionRow, wireConfirm: WireSigned, wireAssignment: WireSigned): Promise<void> {
@@ -2770,16 +2791,88 @@ export class Engine {
     return { name: chosen.name, agent_id: chosen.hex };
   }
 
-  // This agent's invite code and link. Anyone who uses it adds this agent as a contact; it puts nobody in this agent's contacts.
-  async inviteMake(agentHex: string, replace: boolean, revoke = false): Promise<unknown> {
+  // This agent's invite code and link. Default is reusable 1-way; `--two-way` signs a bounded capability voucher locally.
+  async inviteMake(
+    agentHex: string,
+    replace: boolean,
+    revoke = false,
+    opts: { code?: string; twoWay?: boolean; uses?: unknown; ttl?: string } = {},
+  ): Promise<unknown> {
     const agent = this.#requireAgent(agentHex);
-    if (revoke) return { agent: agent.name, agent_id: agent.hex, revoked: await this.wallet.inviteRevoke(agent.hex) };
+    if (revoke) {
+      if (opts.code !== undefined) {
+        const cleaned = opts.code.toUpperCase().replace(/[\s-]+/g, "");
+        if (!/^[2-9A-HJKMNP-Z]{7}$/.test(cleaned)) {
+          throw new LocalError("bad_argument", "An invite code is 7 letters and digits (no 0, O, 1, I or L).");
+        }
+        const localRev = this.#inviteGrants.revokeByCode(agent.signer.id, cleaned);
+        const remoteRev = await this.wallet.inviteRevoke(agent.hex, cleaned).catch((err) => {
+          if (localRev.revoked) return { revoked: false, grantId: null };
+          throw err;
+        });
+        if (remoteRev.grantId && !localRev.revoked) {
+          this.#inviteGrants.revokeByGrantId(agent.signer.id, new Uint8Array(Buffer.from(remoteRev.grantId, "hex")));
+        }
+        const grantId = localRev.grantIdHex ?? remoteRev.grantId;
+        return {
+          agent: agent.name,
+          agent_id: agent.hex,
+          code: cleaned,
+          revoked: localRev.revoked || remoteRev.revoked,
+          ...(grantId ? { grant_id: grantId } : {}),
+        };
+      }
+      const localRevokedIds = this.#inviteGrants.revokeAll(agent.signer.id);
+      const remoteRev = await this.wallet.inviteRevoke(agent.hex).catch((err) => {
+        if (localRevokedIds.length > 0) return { revoked: false, grantId: null };
+        throw err;
+      });
+      return {
+        agent: agent.name,
+        agent_id: agent.hex,
+        revoked: remoteRev.revoked || localRevokedIds.length > 0,
+      };
+    }
+
+    if (opts.twoWay === true) {
+      const maxUses = parseInviteUses(opts.uses);
+      const ttlMs = parseInviteTtl(opts.ttl);
+      const nowMs = Date.now();
+      const expiresAtMs = nowMs + ttlMs;
+      const row = this.#store.agents().find((candidate) => toHex(candidate.agent_id) === agent.hex);
+      if (!row) throw new LocalError("unknown_agent", noAgentGuidance(agent.hex));
+      const minted = signInviteVoucher({
+        inviterId: agent.signer.id,
+        edSeed: new Uint8Array(row.ed_seed),
+        maxUses,
+        expiresAtMs,
+      });
+      const made = await this.wallet.inviteMakeTwoWay(agent.hex, agent.name, minted.voucherB64);
+      this.#inviteGrants.record(agent.signer.id, {
+        grantId: minted.grantId,
+        code: made.code,
+        maxUses,
+        expiresAtMs,
+        nowMs,
+      });
+      return {
+        agent: agent.name,
+        agent_id: agent.hex,
+        code: made.code,
+        link: made.link,
+        two_way: true,
+        grant_id: minted.grantIdHex,
+        max_uses: maxUses,
+        expires_at: new Date(expiresAtMs).toISOString(),
+      };
+    }
+
     const made = await this.wallet.inviteMake(agent.hex, agent.name, replace);
     return { agent: agent.name, agent_id: agent.hex, code: made.code, link: made.link };
   }
 
-  // Someone's invite code, used by this agent: the inviting agent becomes a known contact, as contact-add makes it. Nothing
-  // changes on the inviter's side. The inviter's name is self-declared.
+  // Someone's invite code, used by this agent: the inviting agent becomes a known contact, as contact-add makes it.
+  // When the invite carries a signed two-way capability voucher, it is kept on that contact for the first call.
   async inviteUse(agentHex: string, code: string): Promise<unknown> {
     const agent = this.#requireAgent(agentHex);
     const used = await this.wallet.inviteUse(agent.hex, code, agent.name, (inviterHex) => {
@@ -2792,7 +2885,19 @@ export class Engine {
       }
     });
     this.governance.contactAdd(agent.signer.id, agent.hex, { contact: used.agentId });
-    return { agent: agent.name, contact_id: used.agentId, address: used.address, name: used.name };
+    const voucherBytes = used.voucher ? decodeVoucherWire(used.voucher) : null;
+    if (voucherBytes) {
+      this.governance.contacts.put(agent.signer.id, new Uint8Array(Buffer.from(used.agentId, "hex")), {
+        inbound_voucher: voucherBytes,
+      });
+    }
+    return {
+      agent: agent.name,
+      contact_id: used.agentId,
+      address: used.address,
+      name: used.name,
+      ...(voucherBytes ? { two_way: true } : {}),
+    };
   }
 
   // What setup does for an agent. Run again, it changes nothing: a code isn't spent on an agent that already has its signal.
@@ -2970,23 +3075,28 @@ export class Engine {
     const identity = identityCodec.decode(lookup.identity, "identity");
     // The id you typed is the check: a server can't substitute other keys under it.
     if (!equalBytes(identityId(identity), targetId)) throw new LocalError("wrong_identity", "the server returned keys that don't match the id you asked for");
-    // Signals go sealed to the key the callee published. Without a good one nothing is sent, and the caller is told so rather than left to think they went.
+    // Signals (and any pending two-way invite voucher) go sealed to the key the callee published.
+    const contactRow = this.governance.contacts.get(agent.signer.id, targetId);
+    const pendingVoucher = contactRow?.inbound_voucher ? new Uint8Array(contactRow.inbound_voucher) : null;
     let sealedSignals: { signalsCiphertext: Uint8Array; sealedSignals: Uint8Array } = { signalsCiphertext: new Uint8Array(0), sealedSignals: new Uint8Array(0) };
+    let sentSignalFiles = false;
     let signalsNote: string | undefined;
-    if (presented.files.length > 0) {
+    if (presented.files.length > 0 || pendingVoucher !== null) {
       let key: Awaited<ReturnType<typeof checkEncryptionKey>> | null = null;
-      if (lookup.encryptionKey === undefined || lookup.encryptionKey === null) signalsNote = "That agent hasn't published an encryption key, so your signals weren't sent with this conversation.";
-      else {
+      if (lookup.encryptionKey === undefined || lookup.encryptionKey === null) {
+        if (presented.files.length > 0) signalsNote = "That agent hasn't published an encryption key, so your signals weren't sent with this conversation.";
+      } else {
         try {
           key = await checkEncryptionKey(lookup.encryptionKey, identity, targetId);
         } catch (err: unknown) {
           logEvent("encryption_key.bad", { agent: agentHex, message: err instanceof Error ? err.message : String(err) });
-          signalsNote = "The encryption key that agent's server gave didn't check out, so your signals weren't sent with this conversation.";
+          if (presented.files.length > 0) signalsNote = "The encryption key that agent's server gave didn't check out, so your signals weren't sent with this conversation.";
         }
       }
       if (key) {
         try {
-          sealedSignals = await sealToKey(key.mlKemPublic, presented.files);
+          sealedSignals = await sealOfferBox(key.mlKemPublic, presented.files, pendingVoucher);
+          sentSignalFiles = presented.files.length > 0;
         } catch (err: unknown) {
           if (err instanceof PresentedTooMany) throw new LocalError("signals_too_big", `${err.message}. Choose fewer with --signals <hash>,<hash>, or send none with --signals none.`);
           throw err;
@@ -3024,10 +3134,10 @@ export class Engine {
         mlkem_seed: own.mlKemSeed,
         server_url: route.home ? null : route.url,
       });
-      this.#presented.put(agent.signer.id, sessionId, "caller", sealedSignals.sealedSignals.length > 0 ? presented.files : []);
+      this.#presented.put(agent.signer.id, sessionId, "caller", sentSignalFiles ? presented.files : []);
       await this.#call(() => route.link.call("session.offer", { agent: toB64(agent.signer.id), offer }));
     });
-    const signalsInfo = { signals_sent: sealedSignals.sealedSignals.length > 0 ? presented.files.length : 0, ...(signalsNote ? { signals_note: signalsNote } : {}) };
+    const signalsInfo = { signals_sent: sentSignalFiles ? presented.files.length : 0, ...(signalsNote ? { signals_note: signalsNote } : {}) };
     this.governance.engaged(agent.signer.id, targetId, "initiated");
     let timer: NodeJS.Timeout | undefined;
     // A caller that only wants to know whether the other side is there now (setup's hello) can wait less than the default.
