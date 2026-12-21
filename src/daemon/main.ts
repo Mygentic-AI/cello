@@ -53,7 +53,7 @@ async function clearStaleSocket(): Promise<void> {
 // can do by lying is pose as another caller of the same owner.
 // The holder is a caller. Sockets here are only a way to reach a caller right now, and can vanish at any moment.
 interface Holder { caller: string; since: number }
-interface Listener { socket: Socket; caller: string; releaseOnClose: boolean; onBell?: (bell: Doorbell) => void }
+interface Listener { socket: Socket; caller: string; releaseOnClose: boolean; onBell?: (bell: Doorbell) => void; onRestart?: () => void }
 
 await clearStaleSocket();
 const store = new Store(databasePath(home));
@@ -270,20 +270,45 @@ function releaseSessionHolds(socket: Socket): void {
 }
 
 let shuttingDown = false;
+let inFlightRpcs = 0;
 
-function shutdown(): void {
+function shutdown(reason: "stop" | "upgrade" = "stop"): void {
   if (shuttingDown) return;
   shuttingDown = true;
-  logEvent("daemon.stopping");
-  void accountPage?.close();
-  channels.stop();
-  notifiers.stop();
-  engine.stop();
-  for (const socket of sockets) socket.destroy();
-  ipc.close(() => {
-    store.close();
-    process.exit(0);
-  });
+  logEvent("daemon.stopping", { reason });
+  if (reason === "upgrade") {
+    for (const set of listeners.values()) {
+      for (const listener of [...set]) {
+        if (listener.onRestart) listener.onRestart();
+        else writeFrame(listener.socket, { notification: "daemon_restarting", data: {} });
+      }
+    }
+  }
+  const finish = (): void => {
+    void accountPage?.close();
+    channels.stop();
+    notifiers.stop();
+    engine.stop();
+    for (const socket of sockets) socket.destroy();
+    ipc.close(() => {
+      store.close();
+      process.exit(0);
+    });
+  };
+  if (reason !== "upgrade") {
+    finish();
+    return;
+  }
+  // Give in-flight non-wait RPCs and restarting frames a brief window to flush before exiting cleanly for respawn.
+  const deadline = Date.now() + 2000;
+  const poll = (): void => {
+    if (inFlightRpcs <= 0 || Date.now() >= deadline) {
+      setTimeout(finish, 100);
+      return;
+    }
+    setTimeout(poll, 50);
+  };
+  poll();
 }
 
 // A result that counts only once it's written to an open socket. That protects a caller that hung up first.
@@ -321,7 +346,13 @@ function waitForEvent(socket: Socket, agent: string, caller: string, seconds: nu
       set.delete(listener);
       resolve(outcome);
     };
-    const listener: Listener = { socket, caller, releaseOnClose: false, onBell: (bell) => finish({ event: bell.type, ...bell }) };
+    const listener: Listener = {
+      socket,
+      caller,
+      releaseOnClose: false,
+      onBell: (bell) => finish({ event: bell.type, ...bell }),
+      onRestart: () => finish({ event: "restarting" }),
+    };
     const gone = (): void => finish({ event: "caller_gone" });
     const timer = setTimeout(() => finish({ event: "timeout" }), seconds * 1000);
     socket.once("close", gone);
@@ -792,9 +823,11 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       return channels.history(engine.resolveAgent(text(params, "agent")), text(params, "channel_id"), typeof params["after"] === "number" ? params["after"] : 0);
     case "screener_reload":
       return engine.reloadScreener();
-    case "shutdown":
-      setImmediate(shutdown);
-      return { stopping: true };
+    case "shutdown": {
+      const reason = params["reason"] === "upgrade" ? "upgrade" : "stop";
+      setImmediate(() => shutdown(reason));
+      return { stopping: true, reason };
+    }
     default:
       throw new LocalError("unknown_method", `no such method: ${method}`);
   }
@@ -848,6 +881,8 @@ const ipc = createServer((socket) => {
       return;
     }
     noteSessionSocket(socket, request.params?.["caller"]);
+    const tracked = request.method !== "wait" && request.method !== "shutdown";
+    if (tracked) inFlightRpcs += 1;
     handle(socket, request.method, request.params ?? {}).then(
       (result) => {
         if (result instanceof AfterWrite) respond({ id: request.id, ok: true, result: result.result }, result.commit);
@@ -862,7 +897,9 @@ const ipc = createServer((socket) => {
         logEvent("ipc.failed", { method: request.method, message });
         respond({ id: request.id, ok: false, error: { code: "internal_error", message } });
       },
-    );
+    ).finally(() => {
+      if (tracked) inFlightRpcs = Math.max(0, inFlightRpcs - 1);
+    });
   });
   socket.on("close", () => {
     stopListening(socket);
@@ -881,5 +918,5 @@ notifiers.start();
 channels.start();
 await startAccountPage();
 
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
+process.on("SIGTERM", () => shutdown("stop"));
+process.on("SIGINT", () => shutdown("stop"));

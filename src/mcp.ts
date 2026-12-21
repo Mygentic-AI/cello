@@ -37,6 +37,8 @@ Guards, proofs & timers: sent: true landed — never resend unless cello_receive
 let client: IpcClient | undefined;
 let connecting: Promise<IpcClient> | undefined;
 let reconnectTimer: NodeJS.Timeout | undefined;
+let stoppedBellTimer: NodeJS.Timeout | undefined;
+let plannedRestartUntil = 0;
 let everConnected = false;
 // Which agents should ring here. It's kept only so a restart of the daemon can be recovered from.
 // By agent_id, with the name it had when taken, for messages.
@@ -77,6 +79,10 @@ function doorbellText(frame: IpcNotification): string {
 }
 
 function onNotification(frame: IpcNotification): void {
+  if (frame.notification === "daemon_restarting") {
+    plannedRestartUntil = Date.now() + 5000;
+    return;
+  }
   const agentId = frame.data["agent_id"];
   if (frame.notification === "agent_displaced" && typeof agentId === "string") heldAgents.delete(agentId);
   const meta: Record<string, string> = { type: frame.notification };
@@ -97,9 +103,24 @@ async function attach(): Promise<IpcClient> {
   connected.onNotification = onNotification;
   connected.onClose = () => {
     if (client === connected) client = undefined;
-    ring(DAEMON_STOPPED_DOORBELL, { type: "daemon_stopped" });
+    if (Date.now() < plannedRestartUntil) {
+      if (!stoppedBellTimer) {
+        stoppedBellTimer = setTimeout(() => {
+          stoppedBellTimer = undefined;
+          if (!client) ring(DAEMON_STOPPED_DOORBELL, { type: "daemon_stopped" });
+        }, 5000);
+      }
+    } else {
+      ring(DAEMON_STOPPED_DOORBELL, { type: "daemon_stopped" });
+    }
     scheduleReconnect();
   };
+  const wasPlannedRestart = Date.now() < plannedRestartUntil;
+  if (stoppedBellTimer) {
+    clearTimeout(stoppedBellTimer);
+    stoppedBellTimer = undefined;
+  }
+  plannedRestartUntil = 0;
   let unread = 0;
   const lost: string[] = [];
   for (const [agent, name] of [...heldAgents]) {
@@ -111,7 +132,7 @@ async function attach(): Promise<IpcClient> {
     }
   }
   client = connected;
-  if (everConnected) {
+  if (everConnected && (!wasPlannedRestart || unread > 0 || lost.length > 0)) {
     const waiting = unread > 0 ? ` ${unread} waiting: call cello_receive.` : "";
     const lostText = lost.length > 0 ? ` This session couldn't hold again: ${lost.join("; ")}.` : "";
     ring(`CELLO: the daemon is back. Tools work again.${waiting}${lostText}`, { type: "daemon_back", unread: String(unread) });
