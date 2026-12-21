@@ -1,9 +1,12 @@
 // Background auto-updater for CELLO (@cello-protocol/cli and co-located @cello-protocol/mcp-http).
-// Uses Option B: Ed25519-signed release manifest on top of npm distribution, with cross-process locking,
+// Uses Option B: Ed25519-signed release manifest on top of npm distribution, downloading the exact tarball,
+// verifying SHA-512 over the downloaded bytes before `npm install -g <verified.tgz>`, with token-owned locking,
 // npm prefix writability preflight, crash-loop blocklisting, and independent mcp-http updates.
 import { execFile as execFileCb } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { open, readFile, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { open, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -29,10 +32,14 @@ export const CLI_PACKAGE = "@cello-protocol/cli";
 export const MCP_HTTP_PACKAGE = "@cello-protocol/mcp-http";
 export const CHECK_INTERVAL_MS = 30 * 60_000;
 export const HEALTHY_BOOT_MS = 10_000;
+const STALE_EMPTY_LOCK_MS = 30_000;
+const MAX_JSON_BYTES = 1024 * 1024;
+const MAX_SIG_BYTES = 1024;
+const MAX_TARBALL_BYTES = 50 * 1024 * 1024;
 
 export interface UpdateState {
   lastCheckedAt?: string;
-  lastIssuedAt?: string;
+  lastIssuedAtByChannel?: Partial<Record<UpdateChannel, string>>;
   currentVersion?: string;
   latestVersion?: string;
   policyStatus?: VersionPolicyStatus;
@@ -102,12 +109,19 @@ function defaultManifestBaseUrl(): string {
   return (process.env["CELLO_RELEASE_MANIFEST_URL"] ?? DEFAULT_MANIFEST_BASE_URL).replace(/\/+$/, "");
 }
 
-function assertSafeUrl(raw: string): void {
+export function assertSafeUrl(raw: string): URL {
+  if (/[\x00-\x1F\x7F]/.test(raw)) {
+    throw new Error(`Refusing URL containing control characters: ${JSON.stringify(raw)}`);
+  }
   const parsed = new URL(raw);
+  if (parsed.username || parsed.password) {
+    throw new Error(`Refusing URL containing embedded credentials: ${parsed.origin}`);
+  }
   const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
     throw new Error(`Refusing insecure manifest/registry URL: ${raw}`);
   }
+  return parsed;
 }
 
 function npmCommand(): string {
@@ -121,9 +135,15 @@ async function defaultRunCommand(cmd: string, args: string[]): Promise<{ stdout:
 
 function defaultIsPrefixWritable(prefix: string): boolean {
   try {
-    accessSync(prefix, constants.W_OK);
+    if (process.platform === "win32") {
+      const modules = join(prefix, "node_modules");
+      accessSync(existsSync(modules) ? modules : prefix, constants.W_OK);
+      return true;
+    }
     const libModules = join(prefix, "lib", "node_modules");
-    if (existsSync(libModules)) accessSync(libModules, constants.W_OK);
+    const binDir = join(prefix, "bin");
+    accessSync(existsSync(libModules) ? libModules : prefix, constants.W_OK);
+    accessSync(existsSync(binDir) ? binDir : prefix, constants.W_OK);
     return true;
   } catch {
     return false;
@@ -139,8 +159,11 @@ function readJsonFile<T>(path: string, fallback: T): T {
 }
 
 function writeJsonFile(path: string, value: unknown): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = join(dir, `.${randomUUID()}.tmp`);
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmp, path);
 }
 
 function pidAlive(pid: number): boolean {
@@ -155,27 +178,47 @@ function pidAlive(pid: number): boolean {
 export async function withUpdateLock<T>(home: string, fn: () => Promise<T>): Promise<T | undefined> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const lock = updateLockPath(home);
+  const token = `${process.pid}:${randomUUID()}`;
+  let acquired = false;
+
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const handle = await open(lock, "wx", 0o600);
-      await handle.writeFile(`${process.pid}\n`);
+      await handle.writeFile(`${token}\n`);
       await handle.close();
+      acquired = true;
       break;
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       const raw = await readFile(lock, "utf8").catch(() => "");
-      const holder = Number(raw.trim());
-      if (Number.isInteger(holder) && holder > 0 && !pidAlive(holder)) {
+      const trimmed = raw.trim();
+      const pidPart = trimmed.split(":")[0] ?? "";
+      const holder = Number(pidPart);
+      if (Number.isInteger(holder) && holder > 0) {
+        if (!pidAlive(holder)) {
+          await rm(lock, { force: true });
+          continue;
+        }
+        return undefined;
+      }
+      // Empty or malformed lockfile: only reclaim if stale (older than 30s) to avoid racing a live writer.
+      const info = await stat(lock).catch(() => undefined);
+      if (info && Date.now() - info.mtimeMs > STALE_EMPTY_LOCK_MS) {
         await rm(lock, { force: true });
         continue;
       }
       return undefined;
     }
   }
+
+  if (!acquired) return undefined;
   try {
     return await fn();
   } finally {
-    await rm(lock, { force: true });
+    const current = await readFile(lock, "utf8").catch(() => "");
+    if (current.trim() === token) {
+      await rm(lock, { force: true });
+    }
   }
 }
 
@@ -189,18 +232,22 @@ export function readBlocklist(home = celloHome()): string[] {
 }
 
 /**
- * Called at daemon startup. If a previous upgrade boot crashed before marking healthy,
- * record that target version in the blocklist so the updater won't crash-loop into it.
+ * Called at the very start of daemon startup (before Store/Engine). If a previous upgrade boot
+ * crashed before marking healthy, record that target version in the blocklist so the updater won't crash-loop.
  */
 export function recordBootStart(home = celloHome(), currentVersion = currentCliVersion()): { blocklisted?: string } {
   const pendingPath = updatePendingPath(home);
   if (!existsSync(pendingPath)) return {};
   const pending = readJsonFile<PendingBoot | undefined>(pendingPath, undefined);
-  if (!pending || typeof pending.to !== "string") {
+  if (!pending || typeof pending.to !== "string" || typeof pending.boots !== "number" || !Number.isInteger(pending.boots) || pending.boots < 0) {
     rmSync(pendingPath, { force: true });
     return {};
   }
-  // If we've already attempted booting this pending upgrade once and it's still pending, blocklist it.
+  // If the daemon booted on a different version (e.g., manual downgrade/upgrade), clear the stale pending marker.
+  if (pending.to !== currentVersion) {
+    rmSync(pendingPath, { force: true });
+    return {};
+  }
   if (pending.boots >= 1) {
     const list = readBlocklist(home);
     if (!list.includes(pending.to)) {
@@ -229,30 +276,62 @@ async function defaultInstalledMcpHttpVersion(
   try {
     const { stdout } = await runCommand(process.platform === "win32" ? "cello-mcp-http.cmd" : "cello-mcp-http", ["--version"]);
     const trimmed = stdout.trim();
-    return /^\d+\.\d+\.\d+/.test(trimmed) ? trimmed : undefined;
+    return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(trimmed) ? trimmed : undefined;
   } catch {
     return undefined;
   }
 }
 
-async function fetchText(fetchFn: typeof fetch, url: string): Promise<string> {
+async function fetchBoundedBytes(fetchFn: typeof fetch, url: string, maxBytes: number): Promise<Buffer> {
   assertSafeUrl(url);
-  const res = await fetchFn(url, { signal: AbortSignal.timeout(15_000) });
+  const res = await fetchFn(url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
-  return res.text();
+  const lenHeader = res.headers.get("content-length");
+  if (lenHeader !== null && Number(lenHeader) > maxBytes) {
+    throw new Error(`Response from ${url} exceeds size limit (${maxBytes} bytes).`);
+  }
+  const ab = await res.arrayBuffer();
+  if (ab.byteLength > maxBytes) {
+    throw new Error(`Response from ${url} exceeds size limit (${maxBytes} bytes).`);
+  }
+  return Buffer.from(ab);
 }
 
-async function fetchRegistryIntegrity(
+async function fetchText(fetchFn: typeof fetch, url: string, maxBytes: number): Promise<string> {
+  return (await fetchBoundedBytes(fetchFn, url, maxBytes)).toString("utf8");
+}
+
+async function fetchAndVerifyTarball(
   fetchFn: typeof fetch,
   registryBaseUrl: string,
   pkgName: string,
-  version: string,
-): Promise<string | undefined> {
+  entry: PackageReleaseEntry,
+  tempDir: string,
+): Promise<string> {
+  const registryOrigin = assertSafeUrl(registryBaseUrl).origin;
   const encoded = encodeURIComponent(pkgName);
-  const url = `${registryBaseUrl.replace(/\/+$/, "")}/${encoded}/${encodeURIComponent(version)}`;
-  const raw = await fetchText(fetchFn, url);
-  const parsed = JSON.parse(raw) as { dist?: { integrity?: string } };
-  return parsed.dist?.integrity;
+  const metaUrl = `${registryBaseUrl.replace(/\/+$/, "")}/${encoded}/${encodeURIComponent(entry.version)}`;
+  const rawMeta = await fetchText(fetchFn, metaUrl, MAX_JSON_BYTES);
+  const parsed = JSON.parse(rawMeta) as { dist?: { integrity?: string; tarball?: string } };
+  assertRegistryIntegrity(entry, parsed.dist?.integrity);
+
+  const tarballUrl = parsed.dist?.tarball;
+  if (typeof tarballUrl !== "string" || !tarballUrl) {
+    throw new Error(`npm registry metadata for ${pkgName}@${entry.version} is missing dist.tarball.`);
+  }
+  const parsedTarball = assertSafeUrl(tarballUrl);
+  if (parsedTarball.origin !== registryOrigin) {
+    throw new Error(`Refusing cross-origin tarball URL (${parsedTarball.origin}); expected ${registryOrigin}.`);
+  }
+
+  const bytes = await fetchBoundedBytes(fetchFn, tarballUrl, MAX_TARBALL_BYTES);
+  const computedIntegrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+  assertRegistryIntegrity(entry, computedIntegrity);
+
+  const safeName = pkgName.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const tgzPath = join(tempDir, `${safeName}-${entry.version}.tgz`);
+  writeFileSync(tgzPath, bytes, { mode: 0o600 });
+  return tgzPath;
 }
 
 export async function runUpdateCheck(
@@ -281,16 +360,17 @@ export async function runUpdateCheck(
   const locked = await withUpdateLock(home, async (): Promise<UpdateCheckResult> => {
     const prevState = readUpdateState(home);
     const checkedAt = new Date(now()).toISOString();
+    const prevIssuedAt = prevState.lastIssuedAtByChannel?.[channel];
     let manifest: ReleaseManifest;
     try {
       const [rawJson, sigHex] = await Promise.all([
-        fetchText(fetchFn, `${manifestBaseUrl}/${channel}.json`),
-        fetchText(fetchFn, `${manifestBaseUrl}/${channel}.json.sig`),
+        fetchText(fetchFn, `${manifestBaseUrl}/${channel}.json`, MAX_JSON_BYTES),
+        fetchText(fetchFn, `${manifestBaseUrl}/${channel}.json.sig`, MAX_SIG_BYTES),
       ]);
       manifest = verifyReleaseManifest(rawJson, sigHex, {
         expectedChannel: channel,
         keys: deps.keys,
-        notBeforeIssuedAt: prevState.lastIssuedAt,
+        notBeforeIssuedAt: prevIssuedAt,
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -299,10 +379,15 @@ export async function runUpdateCheck(
       return { action: "error", reason: message };
     }
 
+    const updatedIssuedAtMap: Partial<Record<UpdateChannel, string>> = {
+      ...prevState.lastIssuedAtByChannel,
+      [channel]: manifest.issuedAt,
+    };
+
     const cliEntry: PackageReleaseEntry | undefined = manifest.packages[CLI_PACKAGE];
     if (!cliEntry) {
       const message = `Signed manifest is missing ${CLI_PACKAGE}.`;
-      writeJsonFile(updateStatePath(home), { ...prevState, lastCheckedAt: checkedAt, lastIssuedAt: manifest.issuedAt, currentVersion, lastError: message });
+      writeJsonFile(updateStatePath(home), { ...prevState, lastCheckedAt: checkedAt, lastIssuedAtByChannel: updatedIssuedAtMap, currentVersion, lastError: message });
       return { action: "error", reason: message };
     }
 
@@ -310,7 +395,7 @@ export async function runUpdateCheck(
     const baseState: UpdateState = {
       ...prevState,
       lastCheckedAt: checkedAt,
-      lastIssuedAt: manifest.issuedAt,
+      lastIssuedAtByChannel: updatedIssuedAtMap,
       currentVersion,
       latestVersion: cliEntry.version,
       policyStatus: policy.status,
@@ -319,19 +404,38 @@ export async function runUpdateCheck(
       lastError: undefined,
     };
 
-    if (policy.status === "current") {
+    const blocklist = readBlocklist(home);
+    const cliBlockedByCrash = policy.status !== "current" && !options.manual && blocklist.includes(cliEntry.version);
+    const cliNeedsInstall = policy.status !== "current" && !cliBlockedByCrash;
+
+    // Check co-located @cello-protocol/mcp-http independently so mcp-http-only releases still install.
+    const mcpEntry = manifest.packages[MCP_HTTP_PACKAGE];
+    let installedMcp: string | undefined;
+    let mcpNeedsInstall = false;
+    if (mcpEntry) {
+      try {
+        installedMcp = deps.installedMcpHttpVersion
+          ? await deps.installedMcpHttpVersion()
+          : await defaultInstalledMcpHttpVersion(runCommand);
+        if (installedMcp && compareSemver(installedMcp, mcpEntry.version) < 0) {
+          mcpNeedsInstall = true;
+        }
+      } catch (err: unknown) {
+        logEvent("updater.mcp_http_probe_failed", { message: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    if (!cliNeedsInstall && !mcpNeedsInstall) {
+      if (cliBlockedByCrash) {
+        const reason = `Version ${cliEntry.version} is blocklisted after a previous failed boot.`;
+        writeJsonFile(updateStatePath(home), { ...baseState, lastError: reason });
+        return { action: "skipped", reason, from: currentVersion, to: cliEntry.version, policyStatus: policy.status };
+      }
       writeJsonFile(updateStatePath(home), { ...baseState, permissionWarning: undefined });
       return { action: "up_to_date", from: currentVersion, to: cliEntry.version, policyStatus: policy.status };
     }
 
-    const blocklist = readBlocklist(home);
-    if (!options.manual && blocklist.includes(cliEntry.version)) {
-      const reason = `Version ${cliEntry.version} is blocklisted after a previous failed boot.`;
-      writeJsonFile(updateStatePath(home), { ...baseState, lastError: reason });
-      return { action: "skipped", reason, from: currentVersion, to: cliEntry.version, policyStatus: policy.status };
-    }
-
-    // Verify npm global prefix is writable without sudo before attempting install.
+    // Verify npm global prefix is writable without sudo before downloading or installing.
     let prefix = "";
     try {
       const { stdout } = await runCommand(npmCommand(), ["prefix", "-g"]);
@@ -343,9 +447,10 @@ export async function runUpdateCheck(
     }
 
     if (!prefix || !isPrefixWritable(prefix)) {
-      const warning = `Global npm directory (${prefix || "unknown"}) is not writable without sudo. Run: npm install -g ${CLI_PACKAGE}@${cliEntry.version}`;
+      const targetPkg = cliNeedsInstall ? `${CLI_PACKAGE}@${cliEntry.version}` : `${MCP_HTTP_PACKAGE}@${mcpEntry?.version ?? ""}`;
+      const warning = `Global npm directory (${prefix || "unknown"}) is not writable without sudo. Run: npm install -g ${targetPkg}`;
       writeJsonFile(updateStatePath(home), { ...baseState, permissionWarning: warning });
-      logEvent("updater.permission_denied", { prefix, target: cliEntry.version });
+      logEvent("updater.permission_denied", { prefix, target: targetPkg });
       return {
         action: policy.status === "blocked" ? "blocked" : "permission_denied",
         reason: warning,
@@ -357,56 +462,71 @@ export async function runUpdateCheck(
       };
     }
 
-    // Verify npm registry dist.integrity matches the Ed25519-signed manifest hash before installing.
+    const tempDir = mkdtempSync(join(tmpdir(), "cello-upd-"));
     try {
-      const registryIntegrity = await fetchRegistryIntegrity(fetchFn, registryBaseUrl, CLI_PACKAGE, cliEntry.version);
-      assertRegistryIntegrity(cliEntry, registryIntegrity);
-      await runCommand(npmCommand(), ["install", "-g", `${CLI_PACKAGE}@${cliEntry.version}`]);
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      writeJsonFile(updateStatePath(home), { ...baseState, lastError: message });
-      logEvent("updater.install_failed", { target: cliEntry.version, message });
-      return { action: "error", reason: message, from: currentVersion, to: cliEntry.version, policyStatus: policy.status };
-    }
-
-    // Optionally update co-located @cello-protocol/mcp-http in the same loop only if installed and outdated.
-    let mcpHttpUpdatedTo: string | undefined;
-    const mcpEntry = manifest.packages[MCP_HTTP_PACKAGE];
-    if (mcpEntry) {
-      const installedMcp = deps.installedMcpHttpVersion
-        ? await deps.installedMcpHttpVersion()
-        : await defaultInstalledMcpHttpVersion(runCommand);
-      if (installedMcp && compareSemver(installedMcp, mcpEntry.version) < 0) {
+      if (cliNeedsInstall) {
         try {
-          const mcpIntegrity = await fetchRegistryIntegrity(fetchFn, registryBaseUrl, MCP_HTTP_PACKAGE, mcpEntry.version);
-          assertRegistryIntegrity(mcpEntry, mcpIntegrity);
-          await runCommand(npmCommand(), ["install", "-g", `${MCP_HTTP_PACKAGE}@${mcpEntry.version}`]);
+          const verifiedTgz = await fetchAndVerifyTarball(fetchFn, registryBaseUrl, CLI_PACKAGE, cliEntry, tempDir);
+          await runCommand(npmCommand(), ["install", "-g", verifiedTgz]);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : String(err);
+          writeJsonFile(updateStatePath(home), { ...baseState, lastError: message });
+          logEvent("updater.install_failed", { target: cliEntry.version, message });
+          return { action: "error", reason: message, from: currentVersion, to: cliEntry.version, policyStatus: policy.status };
+        }
+      }
+
+      let mcpHttpUpdatedTo: string | undefined;
+      if (mcpNeedsInstall && mcpEntry) {
+        try {
+          const verifiedMcpTgz = await fetchAndVerifyTarball(fetchFn, registryBaseUrl, MCP_HTTP_PACKAGE, mcpEntry, tempDir);
+          await runCommand(npmCommand(), ["install", "-g", verifiedMcpTgz]);
           mcpHttpUpdatedTo = mcpEntry.version;
           logEvent("updater.mcp_http_updated", { from: installedMcp, to: mcpEntry.version });
         } catch (err: unknown) {
           logEvent("updater.mcp_http_failed", { target: mcpEntry.version, message: err instanceof Error ? err.message : String(err) });
+          if (!cliNeedsInstall) {
+            const message = err instanceof Error ? err.message : String(err);
+            writeJsonFile(updateStatePath(home), { ...baseState, lastError: message });
+            return { action: "error", reason: message, from: currentVersion, to: cliEntry.version, policyStatus: policy.status };
+          }
         }
       }
-    }
 
-    writeJsonFile(updatePendingPath(home), { from: currentVersion, to: cliEntry.version, ts: now(), boots: 0 } satisfies PendingBoot);
-    writeJsonFile(updateStatePath(home), {
-      ...baseState,
-      permissionWarning: undefined,
-      lastError: undefined,
-      lastUpdatedTo: cliEntry.version,
-      lastUpdatedAt: checkedAt,
-    });
-    logEvent("updater.updated", { from: currentVersion, to: cliEntry.version, mcpHttpUpdatedTo });
-    deps.onRestartNeeded?.();
-    return {
-      action: "updated",
-      from: currentVersion,
-      to: cliEntry.version,
-      mcpHttpUpdatedTo,
-      policyStatus: policy.status,
-      restartRequired: true,
-    };
+      if (cliNeedsInstall) {
+        writeJsonFile(updatePendingPath(home), { from: currentVersion, to: cliEntry.version, ts: now(), boots: 0 } satisfies PendingBoot);
+        writeJsonFile(updateStatePath(home), {
+          ...baseState,
+          permissionWarning: undefined,
+          lastError: undefined,
+          lastUpdatedTo: cliEntry.version,
+          lastUpdatedAt: checkedAt,
+        });
+        logEvent("updater.updated", { from: currentVersion, to: cliEntry.version, mcpHttpUpdatedTo });
+        deps.onRestartNeeded?.();
+        return {
+          action: "updated",
+          from: currentVersion,
+          to: cliEntry.version,
+          mcpHttpUpdatedTo,
+          policyStatus: policy.status,
+          restartRequired: true,
+        };
+      }
+
+      // Only mcp-http was updated; daemon does not need to restart.
+      writeJsonFile(updateStatePath(home), { ...baseState, permissionWarning: undefined, lastError: undefined });
+      return {
+        action: "updated",
+        from: currentVersion,
+        to: currentVersion,
+        mcpHttpUpdatedTo,
+        policyStatus: policy.status,
+        restartRequired: false,
+      };
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   if (locked === undefined) {
@@ -426,7 +546,6 @@ export class DaemonUpdater {
 
   start(): void {
     const home = this.#deps.home ?? celloHome();
-    recordBootStart(home, this.#deps.currentVersion ?? currentCliVersion());
     this.#bootTimer = setTimeout(() => {
       markBootHealthy(home);
       void runUpdateCheck(this.#deps).catch((err: unknown) => {
