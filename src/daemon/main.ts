@@ -26,7 +26,8 @@ import { currentSetting } from "./settings.ts";
 import { celloHome, databasePath, endpointIsFile, holdsOldVersion, ipcKeyPath, oldVersionMessage, operatorSocketPath, socketPath } from "./paths.ts";
 import { TELEGRAM } from "./telegram.ts";
 import { Store } from "./store.ts";
-import { DaemonUpdater, readUpdateState } from "./updater.ts";
+import { daemonServiceStatus } from "./service.ts";
+import { DaemonUpdater, readUpdateState, recordBootStart } from "./updater.ts";
 
 const home = celloHome();
 if (holdsOldVersion(home)) {
@@ -34,6 +35,8 @@ if (holdsOldVersion(home)) {
   process.exit(1);
 }
 mkdirSync(home, { recursive: true, mode: 0o700 });
+// Record boot start before initializing Store/Engine so startup crashes on a bad upgrade are caught and blocklisted.
+recordBootStart(home);
 const path = socketPath(home);
 const ipcKey = ipcHandshakeRequired() ? newIpcKey() : undefined;
 
@@ -278,10 +281,19 @@ function shutdown(reason: "stop" | "upgrade" = "stop"): void {
   shuttingDown = true;
   logEvent("daemon.stopping", { reason });
   if (reason === "upgrade") {
+    const notified = new Set<Socket>();
     for (const set of listeners.values()) {
       for (const listener of [...set]) {
-        if (listener.onRestart) listener.onRestart();
-        else writeFrame(listener.socket, { notification: "daemon_restarting", data: {} });
+        if (listener.onRestart) {
+          listener.onRestart();
+          notified.add(listener.socket);
+        }
+      }
+    }
+    for (const socket of sockets) {
+      if (!notified.has(socket)) {
+        writeFrame(socket, { notification: "daemon_restarting", data: {} });
+        notified.add(socket);
       }
     }
   }
@@ -868,10 +880,17 @@ async function startAccountPage(): Promise<void> {
 
 const ipc = createServer((socket) => {
   sockets.add(socket);
-  const respond = (response: IpcResponse, afterWrite?: () => void): void => {
-    if (socket.destroyed) return;
+  const respond = (response: IpcResponse, afterWrite?: () => void, onDone?: () => void): void => {
+    if (socket.destroyed) {
+      onDone?.();
+      return;
+    }
     socket.write(`${JSON.stringify(response)}\n`, (err) => {
-      if (!err && afterWrite) afterWrite();
+      try {
+        if (!err && afterWrite) afterWrite();
+      } finally {
+        onDone?.();
+      }
     });
   };
   createInterface({ input: socket }).on("line", (line) => {
@@ -882,26 +901,34 @@ const ipc = createServer((socket) => {
       socket.destroy();
       return;
     }
+    if (shuttingDown && request.method !== HELLO_METHOD) {
+      respond({ id: request.id, ok: false, error: { code: "daemon_restarting", message: "The daemon is restarting; retry shortly." } });
+      return;
+    }
     noteSessionSocket(socket, request.params?.["caller"]);
     const tracked = request.method !== "wait" && request.method !== "shutdown";
     if (tracked) inFlightRpcs += 1;
+    let released = false;
+    const release = (): void => {
+      if (!tracked || released) return;
+      released = true;
+      inFlightRpcs = Math.max(0, inFlightRpcs - 1);
+    };
     handle(socket, request.method, request.params ?? {}).then(
       (result) => {
-        if (result instanceof AfterWrite) respond({ id: request.id, ok: true, result: result.result }, result.commit);
-        else respond({ id: request.id, ok: true, result });
+        if (result instanceof AfterWrite) respond({ id: request.id, ok: true, result: result.result }, result.commit, release);
+        else respond({ id: request.id, ok: true, result }, undefined, release);
       },
       (err: unknown) => {
         if (err instanceof LocalError) {
-          respond({ id: request.id, ok: false, error: { code: err.code, message: err.message } });
+          respond({ id: request.id, ok: false, error: { code: err.code, message: err.message } }, undefined, release);
           return;
         }
         const message = err instanceof Error ? err.message : String(err);
         logEvent("ipc.failed", { method: request.method, message });
-        respond({ id: request.id, ok: false, error: { code: "internal_error", message } });
+        respond({ id: request.id, ok: false, error: { code: "internal_error", message } }, undefined, release);
       },
-    ).finally(() => {
-      if (tracked) inFlightRpcs = Math.max(0, inFlightRpcs - 1);
-    });
+    );
   });
   socket.on("close", () => {
     stopListening(socket);
@@ -915,7 +942,16 @@ const ipc = createServer((socket) => {
 if (ipcKey) writeFileSync(ipcKeyPath(home), `${ipcKey}\n`, { mode: 0o600 });
 await new Promise<void>((resolve) => ipc.listen({ path, readableAll: false, writableAll: false }, resolve));
 logEvent("daemon.listening", { pid: process.pid, server: serverUrl });
-const updater = new DaemonUpdater({ home, onRestartNeeded: () => shutdown("upgrade") });
+const updater = new DaemonUpdater({
+  home,
+  onRestartNeeded: () => {
+    if (daemonServiceStatus().installed) {
+      shutdown("upgrade");
+    } else {
+      logEvent("updater.restart_required", { message: "Update installed; run `cello logout && cello login` or `cello daemon enable` to activate." });
+    }
+  },
+});
 await engine.start();
 notifiers.start();
 channels.start();

@@ -38,7 +38,8 @@ let client: IpcClient | undefined;
 let connecting: Promise<IpcClient> | undefined;
 let reconnectTimer: NodeJS.Timeout | undefined;
 let stoppedBellTimer: NodeJS.Timeout | undefined;
-let plannedRestartUntil = 0;
+let inPlannedRestart = false;
+const PLANNED_RESTART_GRACE_MS = 12_000;
 let everConnected = false;
 // Which agents should ring here. It's kept only so a restart of the daemon can be recovered from.
 // By agent_id, with the name it had when taken, for messages.
@@ -80,7 +81,7 @@ function doorbellText(frame: IpcNotification): string {
 
 function onNotification(frame: IpcNotification): void {
   if (frame.notification === "daemon_restarting") {
-    plannedRestartUntil = Date.now() + 5000;
+    inPlannedRestart = true;
     return;
   }
   const agentId = frame.data["agent_id"];
@@ -103,24 +104,25 @@ async function attach(): Promise<IpcClient> {
   connected.onNotification = onNotification;
   connected.onClose = () => {
     if (client === connected) client = undefined;
-    if (Date.now() < plannedRestartUntil) {
+    if (inPlannedRestart) {
       if (!stoppedBellTimer) {
         stoppedBellTimer = setTimeout(() => {
           stoppedBellTimer = undefined;
+          inPlannedRestart = false;
           if (!client) ring(DAEMON_STOPPED_DOORBELL, { type: "daemon_stopped" });
-        }, 5000);
+        }, PLANNED_RESTART_GRACE_MS);
       }
     } else {
       ring(DAEMON_STOPPED_DOORBELL, { type: "daemon_stopped" });
     }
     scheduleReconnect();
   };
-  const wasPlannedRestart = Date.now() < plannedRestartUntil;
+  const wasPlannedRestart = inPlannedRestart;
   if (stoppedBellTimer) {
     clearTimeout(stoppedBellTimer);
     stoppedBellTimer = undefined;
   }
-  plannedRestartUntil = 0;
+  inPlannedRestart = false;
   let unread = 0;
   const lost: string[] = [];
   for (const [agent, name] of [...heldAgents]) {

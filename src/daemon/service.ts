@@ -33,7 +33,6 @@ export interface ServiceStatus {
 
 function assertNoControlChars(label: string, value: string): void {
   // Reject XML 1.0 illegal control characters and newlines that could inject directives.
-  // eslint-disable-next-line no-control-regex
   if (/[\x00-\x08\x0B\x0C\x0E-\x1F\r\n]/.test(value)) {
     throw new Error(`Invalid control character in ${label}.`);
   }
