@@ -15,6 +15,7 @@ import { exportTranscript, runLocal } from "./local-operations.ts";
 import { formatConfirmPreview, sanitizeTerminalText } from "./terminal-preview.ts";
 import { type MacAppEnv, addNotifier, macAppEnv } from "./mac-app.ts";
 import { daemonUnit, installBridge } from "./hermes-bridge.ts";
+import { daemonServiceStatus, disableDaemonService, enableDaemonService, startDaemonService, stopDaemonService } from "./daemon/service.ts";
 import { connectAntigravity } from "./install-mcp.ts";
 import { SETUP_HELP, setup } from "./setup.ts";
 import { commandSigner, parseRootName, signIssuerListFile } from "./issuer-list-sign.ts";
@@ -109,6 +110,7 @@ const SECTIONS: readonly { group: string; intro: readonly string[]; rows: readon
       ["setup", "Set up this machine and its first agent, with a setup code or your email."],
       ["login", "Start the daemon, the background service that keeps agents connected, and connect it to a federated server."],
       ["logout", "Stop the daemon. Conversations carry on after the next login."],
+      ["daemon", "Enable, disable, or check auto-start on reboot (LaunchAgent on macOS, systemd on Linux)."],
       "dashboard",
       ["bridge", "Connect another agent app to an agent on this machine, so it can use CELLO. Today: Hermes."],
       ["connect", "Install the CELLO plugin and MCP config in another app, local or hosted URL. Today: Antigravity."],
@@ -440,6 +442,30 @@ async function login(args: string[]): Promise<void> {
   } catch (err: unknown) {
     if (!(err instanceof DaemonGone)) throw err;
   }
+  if (!server && daemonServiceStatus().installed) {
+    startDaemonService();
+    let client: IpcClient | undefined;
+    for (let i = 0; i < 40; i++) {
+      try {
+        client = await IpcClient.connect(socketPath());
+        break;
+      } catch (err: unknown) {
+        if (!(err instanceof DaemonGone)) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+    }
+    if (client) {
+      let status = await client.call("status") as { pid: number; server: string; connected: boolean; problem: string | null };
+      for (let i = 0; i < 50 && !status.connected; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        status = await client.call("status") as typeof status;
+      }
+      client.close();
+      const state = status.connected ? "connected" : `not connected yet (${status.problem ?? "still trying"}). It keeps trying by itself`;
+      process.stdout.write(`Daemon started (service), process ${status.pid}, for ${status.server}: ${state}.\n`);
+      return;
+    }
+  }
   const client = await startDaemon(server);
   // A far-away server takes a moment. Say what's true rather than implying it's ready.
   let status = await client.call("status") as { pid: number; server: string; connected: boolean; problem: string | null };
@@ -741,9 +767,40 @@ async function main(): Promise<void> {
     }
     return issuerListSignCommand(args);
   }
+  if (command === "daemon") {
+    const sub = args[0];
+    if (!sub || wantsHelp) {
+      process.stdout.write("Usage: cello daemon <enable|disable|status>\n\nRegister the CELLO daemon with the OS service manager (LaunchAgent on macOS, systemd user service on Linux) so it starts automatically on reboot and restarts cleanly after auto-updates.\n");
+      return;
+    }
+    if (sub === "status") {
+      const s = daemonServiceStatus();
+      process.stdout.write(asJson ? `${JSON.stringify(s, null, 2)}\n` : s.installed
+        ? `Daemon auto-start is enabled (${s.label} at ${s.unitPath}).\n`
+        : s.supported
+          ? `Daemon auto-start is not enabled. Run: cello daemon enable\n`
+          : `Daemon auto-start is not supported on ${s.platform}.\n`);
+      return;
+    }
+    if (sub === "enable") {
+      const s = enableDaemonService();
+      process.stdout.write(asJson ? `${JSON.stringify(s, null, 2)}\n` : `Daemon auto-start enabled (${s.label} at ${s.unitPath}).\n`);
+      return;
+    }
+    if (sub === "disable") {
+      const s = disableDaemonService();
+      process.stdout.write(asJson ? `${JSON.stringify(s, null, 2)}\n` : `Daemon auto-start disabled (${s.label}).\n`);
+      return;
+    }
+    usageError(`Unknown daemon subcommand: ${sub}. Expected enable, disable, or status.`);
+  }
   if (command === "logout") {
     if (wantsHelp) {
       process.stdout.write("Usage: cello logout\n\nStop the daemon. Conversations carry on after the next login.\n");
+      return;
+    }
+    if (stopDaemonService()) {
+      process.stdout.write("Daemon service stopped.\n");
       return;
     }
     const client = await IpcClient.connect(socketPath());
