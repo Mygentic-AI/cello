@@ -26,6 +26,7 @@ import { currentSetting } from "./settings.ts";
 import { celloHome, databasePath, endpointIsFile, holdsOldVersion, ipcKeyPath, oldVersionMessage, operatorSocketPath, socketPath } from "./paths.ts";
 import { TELEGRAM } from "./telegram.ts";
 import { Store } from "./store.ts";
+import { DaemonUpdater, readUpdateState } from "./updater.ts";
 
 const home = celloHome();
 if (holdsOldVersion(home)) {
@@ -285,6 +286,7 @@ function shutdown(reason: "stop" | "upgrade" = "stop"): void {
     }
   }
   const finish = (): void => {
+    updater.stop();
     void accountPage?.close();
     channels.stop();
     notifiers.stop();
@@ -419,7 +421,7 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       // A fact about this thread, measured here. It's the longest it has been held up since the last time anyone asked.
       const longestStallMs = Math.max(0, Math.round(mainThreadDelay.max / 1e6 - STALL_RESOLUTION_MS));
       mainThreadDelay.reset();
-      return { pid: process.pid, home, main_thread: { longest_stall_ms: longestStallMs }, account_page: accountPageState, ...(engine.status() as object) };
+      return { pid: process.pid, home, main_thread: { longest_stall_ms: longestStallMs }, account_page: accountPageState, update: readUpdateState(home), ...(engine.status() as object) };
     }
     // The link carries the secret, so it goes only to a person at a terminal.
     case "dashboard": {
@@ -913,10 +915,12 @@ const ipc = createServer((socket) => {
 if (ipcKey) writeFileSync(ipcKeyPath(home), `${ipcKey}\n`, { mode: 0o600 });
 await new Promise<void>((resolve) => ipc.listen({ path, readableAll: false, writableAll: false }, resolve));
 logEvent("daemon.listening", { pid: process.pid, server: serverUrl });
+const updater = new DaemonUpdater({ home, onRestartNeeded: () => shutdown("upgrade") });
 await engine.start();
 notifiers.start();
 channels.start();
 await startAccountPage();
+updater.start();
 
 process.on("SIGTERM", () => shutdown("stop"));
 process.on("SIGINT", () => shutdown("stop"));

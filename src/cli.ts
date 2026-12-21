@@ -16,6 +16,8 @@ import { formatConfirmPreview, sanitizeTerminalText } from "./terminal-preview.t
 import { type MacAppEnv, addNotifier, macAppEnv } from "./mac-app.ts";
 import { daemonUnit, installBridge } from "./hermes-bridge.ts";
 import { daemonServiceStatus, disableDaemonService, enableDaemonService, startDaemonService, stopDaemonService } from "./daemon/service.ts";
+import { runUpdateCheck } from "./daemon/updater.ts";
+import type { UpdateChannel } from "./updater/release-manifest.ts";
 import { connectAntigravity } from "./install-mcp.ts";
 import { SETUP_HELP, setup } from "./setup.ts";
 import { commandSigner, parseRootName, signIssuerListFile } from "./issuer-list-sign.ts";
@@ -111,6 +113,7 @@ const SECTIONS: readonly { group: string; intro: readonly string[]; rows: readon
       ["login", "Start the daemon, the background service that keeps agents connected, and connect it to a federated server."],
       ["logout", "Stop the daemon. Conversations carry on after the next login."],
       ["daemon", "Enable, disable, or check auto-start on reboot (LaunchAgent on macOS, systemd on Linux)."],
+      ["update", "Check the signed release manifest and upgrade CELLO (and co-located cello-mcp-http) from npm."],
       "dashboard",
       ["bridge", "Connect another agent app to an agent on this machine, so it can use CELLO. Today: Hermes."],
       ["connect", "Install the CELLO plugin and MCP config in another app, local or hosted URL. Today: Antigravity."],
@@ -793,6 +796,43 @@ async function main(): Promise<void> {
       return;
     }
     usageError(`Unknown daemon subcommand: ${sub}. Expected enable, disable, or status.`);
+  }
+  if (command === "update") {
+    if (wantsHelp) {
+      process.stdout.write("Usage: cello update [--channel latest|beta]\n\nCheck the Ed25519-signed CELLO release manifest, verify npm package integrity, install any newer release, and restart a running daemon cleanly.\n");
+      return;
+    }
+    const chAt = args.indexOf("--channel");
+    let channel: UpdateChannel | undefined;
+    if (chAt >= 0) {
+      const val = args[chAt + 1];
+      if (val !== "latest" && val !== "beta") usageError("--channel must be latest or beta");
+      channel = val;
+    }
+    const res = await runUpdateCheck({ channel }, { manual: true });
+    if (res.restartRequired) {
+      try {
+        const running = await IpcClient.connect(socketPath());
+        await running.call("shutdown", { reason: "upgrade" });
+        running.close();
+      } catch (err: unknown) {
+        if (!(err instanceof DaemonGone)) throw err;
+      }
+    }
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    } else if (res.action === "up_to_date") {
+      process.stdout.write(`CELLO is already up to date (${res.from}).\n`);
+    } else if (res.action === "updated") {
+      const extra = res.mcpHttpUpdatedTo ? ` (and cello-mcp-http to ${res.mcpHttpUpdatedTo})` : "";
+      process.stdout.write(`Updated CELLO from ${res.from} to ${res.to}${extra}.\n`);
+    } else {
+      process.stdout.write(`Update ${res.action}: ${res.reason ?? "no details"}\n`);
+    }
+    if (res.action === "error" || res.action === "permission_denied" || res.action === "blocked") {
+      process.exitCode = EXIT_REFUSED;
+    }
+    return;
   }
   if (command === "logout") {
     if (wantsHelp) {
