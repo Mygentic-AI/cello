@@ -370,7 +370,12 @@ export async function setup(args: string[], host: SetupHost): Promise<number> {
     let inviteOutcome: Record<string, unknown> | null = null;
     if (inviteCode) {
       try {
-        const used = await client.call("invite_use", { agent: agent.agent_id, code: inviteCode, caller: host.caller }) as { address: string; name: string; contact_id: string };
+        const used = await client.call("invite_use", {
+          agent: agent.agent_id,
+          code: inviteCode,
+          skip_handshake: !agent.already_set_up,
+          caller: host.caller,
+        }) as { address: string; name: string; contact_id: string };
         invited = { address: used.address, name: used.name, contact_id: used.contact_id };
         inviteOutcome = { contact_id: used.contact_id, name: used.name, hello: "not_sent" };
       } catch (err: unknown) {

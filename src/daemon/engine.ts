@@ -1807,6 +1807,11 @@ export class Engine {
     if (!fromMe && !closing && local.role === "callee" && this.#away.visit(agent.signer.id, local.session_id)?.state === "sent") {
       this.#background("one-message close", this.#lane(agent.hex, sessionHex, () => this.#closeVisit(agent, local.session_id)));
     }
+    // Zero-message handshake close: when a caller opens a session (e.g. a two-way invite voucher + name handshake) and closes
+    // immediately at position 1 with zero messages sent, echo the close so neither side is left holding a half-open session slot.
+    if (closing && !fromMe && position === 1 && local.role === "callee" && !ownClosed) {
+      this.#background("zero-message handshake close", this.#lane(agent.hex, sessionHex, () => this.#closeInLane(agent, sessionHex).then(() => undefined, () => undefined)));
+    }
     if (nowClosed && local.state !== "closed") {
       logEvent("session.closed", { agent: agent.hex, session: sessionHex });
       this.#events.ring(agent.hex, { ...bell, type: "session_closed" });
@@ -2950,9 +2955,11 @@ export class Engine {
     };
   }
 
-  // Someone's invite code, used by this agent: the inviting agent becomes a known contact, as contact-add makes it.
-  // When the invite carries a valid, unexpired two-way capability voucher for that inviter, it is kept on that contact for the first call.
-  async inviteUse(agentHex: string, code: string): Promise<unknown> {
+  // Someone's invite code, used by this agent: the inviting agent becomes a known contact (with its self-declared name noted),
+  // as contact-add makes it. When the invite carries a valid, unexpired two-way capability voucher, `inviteUse` immediately
+  // runs a short silent voucher + name handshake so both peers appear in each other's contacts right away, falling back cleanly
+  // to first-call voucher attachment if the inviter's daemon is offline.
+  async inviteUse(agentHex: string, code: string, opts: { skipHandshake?: boolean } = {}): Promise<unknown> {
     const agent = this.#requireAgent(agentHex);
     this.#refuseIfStopped(agent, this.#url);
     const used = await this.wallet.inviteUse(agent.hex, code, agent.name, (inviterHex) => {
@@ -2966,20 +2973,77 @@ export class Engine {
     });
     this.governance.contactAdd(agent.signer.id, agent.hex, { contact: used.agentId });
     const inviterBytes = new Uint8Array(Buffer.from(used.agentId, "hex"));
+    this.governance.contacts.noteOfferedName(agent.signer.id, inviterBytes, used.name);
     const decodedBytes = used.voucher ? decodeVoucherWire(used.voucher) : null;
     const validVoucher = decodedBytes && inspectInviteVoucher(decodedBytes, inviterBytes) ? decodedBytes : null;
+    let mutualStatus: "connected" | "deferred_offline" | "deferred_signals" | "refused" | undefined;
     if (validVoucher) {
       this.governance.contacts.put(agent.signer.id, inviterBytes, {
         inbound_voucher: validVoucher,
       });
+      if (!opts.skipHandshake) {
+        mutualStatus = await this.#handshakeInviteVoucher(agent, used.address, inviterBytes);
+      }
     }
     return {
       agent: agent.name,
       contact_id: used.agentId,
       address: used.address,
       name: used.name,
-      ...(validVoucher ? { two_way: true } : {}),
+      ...(validVoucher ? { two_way: true, ...(mutualStatus ? { mutual_status: mutualStatus } : {}) } : {}),
     };
+  }
+
+  async #handshakeInviteVoucher(
+    agent: AgentContext,
+    targetAddress: string,
+    targetId: Uint8Array,
+  ): Promise<"connected" | "deferred_offline" | "deferred_signals" | "refused"> {
+    if (equalBytes(targetId, agent.signer.id)) return "refused";
+    let route: Route;
+    try {
+      const parsed = parseAddress(targetAddress);
+      route = await this.#reach(agent, parsed.server);
+    } catch {
+      return "deferred_offline";
+    }
+    let started: { session_id?: string; state?: string; [ONCE_WRITTEN]?: () => void };
+    try {
+      started = (await this.#initiateOn(agent, route, targetId, undefined, 4, true)) as typeof started;
+    } catch {
+      return "deferred_offline";
+    } finally {
+      this.#doneOpening(route);
+    }
+
+    const sessionHex = started.session_id;
+    if (started.state === "active" && sessionHex) {
+      await this.close(agent.hex, sessionHex).catch(() => undefined);
+      const sessionIdBytes = parseHex(sessionHex, 16, "session_id");
+      const closeDeadline = Date.now() + 500;
+      while (Date.now() < closeDeadline && this.#store.session(agent.signer.id, sessionIdBytes)?.state !== "closed") {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return "connected";
+    }
+    if (started.state === "waiting" && sessionHex) {
+      try {
+        await this.close(agent.hex, sessionHex);
+      } catch (err: unknown) {
+        // Callee answered right as we withdrew (`session_not_active`): wait briefly for activation, then close cleanly.
+        if (err instanceof LocalError && err.code === "session_not_active") {
+          await new Promise((r) => setTimeout(r, 300));
+          const now = this.#store.session(agent.signer.id, parseHex(sessionHex, 16, "session_id"));
+          if (now?.state === "active") {
+            await this.close(agent.hex, sessionHex).catch(() => undefined);
+            return "connected";
+          }
+        }
+      }
+      return "deferred_offline";
+    }
+    const stillArmed = Boolean(this.governance.contacts.get(agent.signer.id, targetId)?.inbound_voucher);
+    return stillArmed ? "deferred_signals" : "refused";
   }
 
   // What setup does for an agent. Run again, it changes nothing: a code isn't spent on an agent that already has its signal.
@@ -3148,7 +3212,7 @@ export class Engine {
   }
 
   // The callee's server hosts, and each side connects to it directly. No server relays for another.
-  async #initiateOn(agent: AgentContext, route: Route, targetId: Uint8Array, signalsSpec?: string, waitFor?: number): Promise<unknown> {
+  async #initiateOn(agent: AgentContext, route: Route, targetId: Uint8Array, signalsSpec?: string, waitFor?: number, silentHandshake = false): Promise<unknown> {
     const agentHex = agent.hex;
     // The set is chosen first, so a bad choice stops here, before anything is looked up or sent.
     const presented = this.wallet.presentable(agentHex, signalsSpec);
@@ -3257,6 +3321,9 @@ export class Engine {
       return { session_id: sessionHex, state: "refused", message: refused, ...signalsInfo };
     }
     if (state === "active") {
+      if (silentHandshake) {
+        return { session_id: sessionHex, state, ...signalsInfo };
+      }
       // The caller speaks first, so what it's to be reminded of at the start comes with the call's answer, not its first read.
       // It counts as shown only once this answer is written, as a read does, so a caller that hung up first still gets it.
       const reminded = this.reminders.due(agent.hex, sessionHex, toHex(targetId), 0, true);

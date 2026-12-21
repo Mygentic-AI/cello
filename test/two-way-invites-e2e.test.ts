@@ -16,15 +16,19 @@ import { IpcClient } from "../src/ipc/client.ts";
 import { decodeCbor } from "../src/protocol/cbor.ts";
 import { equalBytes, toHex } from "../src/protocol/encode.ts";
 import { generateIdentitySeeds, identityId, signerFromSeeds, type PublicIdentity } from "../src/protocol/identity.ts";
-import { assignmentBytes, serverAuthBytes, structureHash } from "../src/protocol/structures.ts";
+import { RunningMerkle } from "../src/protocol/merkle.ts";
+import { EntryKind, ackBytes, assignmentBytes, serverAuthBytes, structureHash } from "../src/protocol/structures.ts";
 import {
   PROTOCOL_VERSION,
+  type WireSigned,
   fromB64,
   identityCodec,
   signatureCodec,
   signedAccept,
+  signedAck,
   signedAssignment,
   signedConfirm,
+  signedEntry,
   signedOffer,
   signedRefuse,
   toB64,
@@ -59,6 +63,8 @@ interface StoredSession {
   refusal: unknown | null;
   greeting: unknown | null;
   tip: number;
+  tree: RunningMerkle;
+  items: { entry: WireSigned; ack: WireSigned; ciphertext: unknown }[];
 }
 
 async function startTestRelay() {
@@ -195,6 +201,8 @@ async function startTestRelay() {
                 refusal: null,
                 greeting: null,
                 tip: 0,
+                tree: new RunningMerkle(),
+                items: [],
               };
               sessions.set(hex, s);
               pushSession(toHex(s.calleeId), s);
@@ -224,8 +232,8 @@ async function startTestRelay() {
             }
             case "session.withdraw": {
               const sessionId = fromB64(frame.params["sessionId"], "sessionId");
-              sessions.delete(toHex(sessionId));
-              ok({ state: "withdrawn" });
+              const existed = sessions.delete(toHex(sessionId));
+              ok({ withdrawn: existed });
               break;
             }
             case "session.confirm": {
@@ -247,6 +255,49 @@ async function startTestRelay() {
               pushSession(toHex(s.callerId), s);
               pushSession(toHex(s.calleeId), s);
               ok({ state: "active", assignment: s.assignment });
+              break;
+            }
+            case "entry.fetch": {
+              const sid = toHex(fromB64(frame.params["sessionId"], "sessionId"));
+              const s = sessions.get(sid);
+              const after = typeof frame.params["after"] === "number" ? frame.params["after"] : 0;
+              ok({ items: s ? s.items.slice(after) : [], tip: s?.items.length ?? 0, longNext: false });
+              break;
+            }
+            case "entry.append": {
+              const entry = frame.params["entry"] as WireSigned;
+              const decoded = signedEntry.decode(entry);
+              const sid = toHex(decoded.fields.sessionId);
+              const s = sessions.get(sid)!;
+              const hash = structureHash(decoded.bytes);
+              const root = s.tree.append(hash);
+              const position = s.items.length + 1;
+              const ackFields = {
+                serverId: signer.id,
+                sessionId: decoded.fields.sessionId,
+                position,
+                entryHash: hash,
+                root,
+                time: Date.now(),
+              };
+              const ack = signedAck.encode({ fields: ackFields, signature: await signer.sign("cello-ack", ackBytes(ackFields)) });
+              const item = { entry, ack, ciphertext: frame.params["ciphertext"] ?? null };
+              s.items.push(item);
+              s.tip = position;
+              if (decoded.fields.kind === EntryKind.close) s.state = "closed";
+              const peerHex = equalBytes(decoded.fields.authorId, s.callerId) ? toHex(s.calleeId) : toHex(s.callerId);
+              if (!mutedAgents.has(peerHex)) {
+                for (const peerSock of sockets.get(peerHex) ?? []) {
+                  if (peerSock.readyState === peerSock.OPEN) {
+                    peerSock.send(JSON.stringify({ v: PROTOCOL_VERSION, push: "entry", agent: peerHex, data: item }));
+                  }
+                }
+              }
+              ok({ ack });
+              break;
+            }
+            case "seal.request": {
+              err("seal_not_configured", "test relay does not seal");
               break;
             }
             default:
@@ -446,10 +497,19 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
       caller: "cli",
     });
 
-    // 1. Bare 1-way invite default unchanged: Jan adds Mateusz, calls Mateusz -> REFUSED (`not_accepting`)
+    // 1. Bare 1-way invite default unchanged: Jan adds Mateusz (with Mateusz's name saved!), calls Mateusz -> REFUSED (`not_accepting`)
     const oneWay = (await mateusz.client.call("invite", { agent: "Mateusz" })) as { code: string; two_way?: boolean };
     assert.equal(oneWay.two_way, undefined);
     await jan.client.call("invite_use", { agent: "Jan", code: oneWay.code });
+    const janContactsAfterOneWay = (await jan.client.call("contacts", { agent: "Jan" })) as {
+      contacts: { contact_id: string; tier: string; who: string; named_by: string }[];
+    };
+    const mateuszOnJan = janContactsAfterOneWay.contacts.find((c) => c.contact_id === mateusz.agentId);
+    assert.ok(mateuszOnJan);
+    assert.equal(mateuszOnJan?.tier, "known");
+    assert.equal(mateuszOnJan?.who, "Mateusz (self-declared)");
+    assert.equal(mateuszOnJan?.named_by, "itself");
+
     const oneWayAttempt = (await jan.client.call("initiate_session", {
       agent: "Jan",
       target: mateusz.agentId,
@@ -459,7 +519,7 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
     assert.equal(oneWayAttempt.state, "refused");
     assert.match(oneWayAttempt.message ?? "", /not accepting/i);
 
-    // 2. Bounded --two-way default (single-use, 7d TTL): Jan redeems and calls Mateusz -> ADMITTED & promoted to known!
+    // 2. Bounded --two-way default (single-use, 7d TTL): Jan redeems -> IMMEDIATELY mutual with names on BOTH sides (before any chat!)
     const singleUse = (await mateusz.client.call("invite", {
       agent: "Mateusz",
       two_way: true,
@@ -468,8 +528,49 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
     assert.equal(singleUse.max_uses, 1);
     assert.notEqual(singleUse.code, oneWay.code, "2-way code must not clobber 1-way code");
 
-    const janUsed = (await jan.client.call("invite_use", { agent: "Jan", code: singleUse.code })) as { two_way?: boolean };
+    const janUsed = (await jan.client.call("invite_use", { agent: "Jan", code: singleUse.code })) as {
+      two_way?: boolean;
+      mutual_status?: string;
+    };
     assert.equal(janUsed.two_way, true);
+    assert.equal(janUsed.mutual_status, "connected");
+
+    // Immediately after `invite_use` (with ZERO manual `initiate_session` calls!), Mateusz ALREADY has Jan in contacts with name!
+    const mateuszContactsImmediate = (await mateusz.client.call("contacts", { agent: "Mateusz" })) as {
+      contacts: { contact_id: string; tier: string; provenance: string; who: string; named_by: string }[];
+    };
+    const janOnMateusz = mateuszContactsImmediate.contacts.find((c) => c.contact_id === jan.agentId);
+    assert.ok(janOnMateusz, "Jan must appear in Mateusz's contacts immediately upon invite_use");
+    assert.equal(janOnMateusz?.tier, "known");
+    assert.equal(janOnMateusz?.provenance, "invite_voucher");
+    assert.equal(janOnMateusz?.who, "Jan (self-declared)");
+    assert.equal(janOnMateusz?.named_by, "itself");
+
+    // And the silent voucher handshake closed cleanly on BOTH Jan and Mateusz (zero dangling active/waiting sessions on either side!)
+    const janSessionsAfterRedeem = (await jan.client.call("sessions", { agent: "Jan" })) as {
+      sessions: { state: string }[];
+    };
+    assert.equal(janSessionsAfterRedeem.sessions.some((s) => s.state === "active" || s.state === "waiting"), false);
+    await until("Mateusz handshake session echoed close", async () => {
+      const mSess = (await mateusz.client.call("sessions", { agent: "Mateusz" })) as {
+        sessions: { state: string }[];
+      };
+      return mSess.sessions.every((s) => s.state === "closed");
+    });
+
+    // Mateusz can even initiate the VERY FIRST real conversation to Jan (since Mateusz already knows Jan!)
+    const mateuszCallsJanFirst = (await mateusz.client.call("initiate_session", {
+      agent: "Mateusz",
+      target: jan.agentId,
+      wait_seconds: 5,
+      caller: "cli",
+    })) as { state: string; session_id: string };
+    assert.equal(mateuszCallsJanFirst.state, "active");
+    await mateusz.client.call("close_session", {
+      agent: "Mateusz",
+      session_id: mateuszCallsJanFirst.session_id,
+      caller: "cli",
+    });
 
     const janCall1 = (await jan.client.call("initiate_session", {
       agent: "Jan",
@@ -478,14 +579,6 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
       caller: "cli",
     })) as { state: string; session_id: string };
     assert.equal(janCall1.state, "active");
-
-    const mateuszContacts = (await mateusz.client.call("contacts", { agent: "Mateusz" })) as {
-      contacts: { contact_id: string; tier: string; provenance: string }[];
-    };
-    const janOnMateusz = mateuszContacts.contacts.find((c) => c.contact_id === jan.agentId);
-    assert.ok(janOnMateusz);
-    assert.equal(janOnMateusz.tier, "known");
-    assert.equal(janOnMateusz.provenance, "invite_voucher");
 
     // Stale knock from Step 1 was cleared from Mateusz's inbox upon voucher promotion
     const mateuszInbox = (await mateusz.client.call("inbox", { agent: "Mateusz" })) as {
@@ -538,14 +631,21 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
       "refused",
     );
 
-    // 5. Revoked voucher rejected EVEN IF ALREADY FETCHED before revoke!
+    // 5. Revoked voucher rejected EVEN IF ALREADY FETCHED while Mateusz's laptop was offline!
     const revocable = (await mateusz.client.call("invite", {
       agent: "Mateusz",
       two_way: true,
     })) as { code: string };
-    // Eve fetches the valid voucher BEFORE Mateusz revokes it:
-    await eve.client.call("invite_use", { agent: "Eve", code: revocable.code });
-    // Now Mateusz revokes that code:
+    // Eve fetches the valid voucher while Mateusz is offline (sleeping laptop fallback -> `deferred_offline`):
+    relay.setMuted(mateusz.agentId, true);
+    const eveDeferred = (await eve.client.call("invite_use", { agent: "Eve", code: revocable.code })) as {
+      two_way?: boolean;
+      mutual_status?: string;
+    };
+    assert.equal(eveDeferred.two_way, true);
+    assert.equal(eveDeferred.mutual_status, "deferred_offline");
+    relay.setMuted(mateusz.agentId, false);
+    // Now Mateusz wakes up and revokes that code BEFORE Eve calls:
     const revRes = (await mateusz.client.call("invite", {
       agent: "Mateusz",
       revoke: true,
@@ -572,7 +672,10 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
       agent: "Mateusz",
       two_way: true,
     })) as { code: string };
-    await mallory.client.call("invite_use", { agent: "Mallory", code: malloryVoucher.code });
+    const malloryUsed = (await mallory.client.call("invite_use", { agent: "Mallory", code: malloryVoucher.code })) as {
+      mutual_status?: string;
+    };
+    assert.equal(malloryUsed.mutual_status, "refused");
     const malloryAttempt = (await mallory.client.call("initiate_session", {
       agent: "Mallory",
       target: mateusz.agentId,
@@ -584,8 +687,11 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
       contacts: { contact_id: string; tier: string }[];
     };
     assert.equal(afterMallory.contacts.find((c) => c.contact_id === mallory.agentId)?.tier, "blocked");
-    // And because Mallory was blocked, her rejected attempt did NOT waste the slot — Eve can still use malloryVoucher!
-    await eve.client.call("invite_use", { agent: "Eve", code: malloryVoucher.code });
+    // And because Mallory was blocked, her rejected attempt did NOT waste the slot — Eve is immediately connected!
+    const eveFromMallorySlot = (await eve.client.call("invite_use", { agent: "Eve", code: malloryVoucher.code })) as {
+      mutual_status?: string;
+    };
+    assert.equal(eveFromMallorySlot.mutual_status, "connected");
     const eveAdmitted = (await eve.client.call("initiate_session", {
       agent: "Eve",
       target: mateusz.agentId,
@@ -594,14 +700,19 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
     })) as { state: string };
     assert.equal(eveAdmitted.state, "active");
 
-    // 7. Expired voucher rejected in multi-daemon E2E
+    // 7. Expired voucher rejected in multi-daemon E2E (fetched while Mateusz was offline, then expired before first call)
     const zosia = await boot("Zosia");
     const expiring = (await mateusz.client.call("invite", {
       agent: "Mateusz",
       two_way: true,
       ttl: "1m",
     })) as { code: string };
-    await zosia.client.call("invite_use", { agent: "Zosia", code: expiring.code });
+    relay.setMuted(mateusz.agentId, true);
+    const zosiaDeferred = (await zosia.client.call("invite_use", { agent: "Zosia", code: expiring.code })) as {
+      mutual_status?: string;
+    };
+    assert.equal(zosiaDeferred.mutual_status, "deferred_offline");
+    relay.setMuted(mateusz.agentId, false);
     // Advance grant expiry into the past on Mateusz's WAL SQLCipher DB to simulate TTL expiration
     const dbKeyHex = readFileSync(join(mateusz.home, "cello.db.key")).toString("hex");
     const db = new Database(join(mateusz.home, "cello.db"));
@@ -659,18 +770,12 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
       agent: "Mateusz",
       two_way: true,
     })) as { code: string };
-    await tomek.client.call("invite_use", { agent: "Tomek", code: protectedVoucher.code });
-
-    // Offline inviter (`waiting` + `close_session` withdrawal, as `cello setup --invite` does): preserves `inbound_voucher`
+    // Offline inviter during `invite_use`: automatically withdraws unanswered handshake offer and preserves `inbound_voucher`!
     relay.setMuted(mateusz.agentId, true);
-    const waitingAttempt = (await tomek.client.call("initiate_session", {
-      agent: "Tomek",
-      target: mateusz.agentId,
-      wait_seconds: 1,
-      caller: "cli",
-    })) as { state: string; session_id: string };
-    assert.equal(waitingAttempt.state, "waiting");
-    await tomek.client.call("close_session", { agent: "Tomek", session_id: waitingAttempt.session_id, caller: "cli" });
+    const tomekDeferred = (await tomek.client.call("invite_use", { agent: "Tomek", code: protectedVoucher.code })) as {
+      mutual_status?: string;
+    };
+    assert.equal(tomekDeferred.mutual_status, "deferred_offline");
     relay.setMuted(mateusz.agentId, false);
 
     // Inbound signal rule (`github` required on `known`) refuses Tomek without burning slot or wiping `inbound_voucher`
@@ -713,6 +818,39 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
       caller: "cli",
     })) as { state: string };
     assert.equal(tomekAdmitted.state, "active");
+
+    // 10. `skip_handshake: true` (used by `cello setup --invite` before sending `INVITE_HELLO`):
+    //     records Mateusz's name + voucher without opening a separate handshake session, then promotes + exchanges names on the hello call
+    const setupPeer = await boot("Setup_Peer");
+    const setupInvite = (await mateusz.client.call("invite", {
+      agent: "Mateusz",
+      two_way: true,
+    })) as { code: string };
+    const skippedRes = (await setupPeer.client.call("invite_use", {
+      agent: "Setup_Peer",
+      code: setupInvite.code,
+      skip_handshake: true,
+    })) as { two_way?: boolean; mutual_status?: string };
+    assert.equal(skippedRes.two_way, true);
+    assert.equal(skippedRes.mutual_status, undefined);
+    const mateuszBeforeHello = (await mateusz.client.call("contacts", { agent: "Mateusz" })) as {
+      contacts: { contact_id: string }[];
+    };
+    assert.equal(mateuszBeforeHello.contacts.find((c) => c.contact_id === setupPeer.agentId), undefined);
+    const setupHello = (await setupPeer.client.call("initiate_session", {
+      agent: "Setup_Peer",
+      target: mateusz.agentId,
+      wait_seconds: 5,
+      caller: "cli",
+    })) as { state: string };
+    assert.equal(setupHello.state, "active");
+    const mateuszAfterHello = (await mateusz.client.call("contacts", { agent: "Mateusz" })) as {
+      contacts: { contact_id: string; who: string; tier: string }[];
+    };
+    const setupOnMateusz = mateuszAfterHello.contacts.find((c) => c.contact_id === setupPeer.agentId);
+    assert.ok(setupOnMateusz);
+    assert.equal(setupOnMateusz?.tier, "known");
+    assert.equal(setupOnMateusz?.who, "Setup_Peer (self-declared)");
   } finally {
     for (const d of daemons) d.stop();
     issuer.close();

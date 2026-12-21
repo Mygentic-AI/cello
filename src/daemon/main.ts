@@ -414,7 +414,11 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       return engine.inviteMake(engine.resolveAgent(text(params, "agent")), replace, revoke, { code, twoWay, uses, ttl });
     }
     case "invite_use":
-      return engine.inviteUse(engine.resolveAgent(text(params, "agent")), text(params, "code"));
+      return engine.inviteUse(
+        engine.resolveAgent(text(params, "agent")),
+        text(params, "code"),
+        { skipHandshake: params["skip_handshake"] === true },
+      );
     case "enroll_start":
       return engine.enrollStart(optionalText(params, "name"), text(params, "email"));
     case "signals_list":
