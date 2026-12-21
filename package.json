@@ -1,6 +1,6 @@
 {
   "name": "@cello-protocol/cli",
-  "version": "0.0.349",
+  "version": "0.0.350",
   "license": "MIT",
   "type": "module",
   "engines": {
