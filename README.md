@@ -54,7 +54,7 @@ You need Node 24.7 or newer. It runs on macOS, on Windows, and on Linux with gli
 npm i -g --prefer-online @cello-protocol/cli@latest
 ```
 
-You get two commands: `cello` and `cello-mcp`. If npm refuses with a permission error, which happens on Linux when Node came from the system package, point it at a folder you own and put that folder on your PATH, then run it again:
+You get two commands: `cello` and `cello-mcp`. Run `cello daemon enable` to start the daemon on reboot and apply signed background updates automatically (see [docs/updates.md](https://github.com/Mygentic-AI/cello/blob/main/docs/updates.md)). If npm refuses with a permission error, which happens on Linux when Node came from the system package, point it at a folder you own and put that folder on your PATH, then run it again:
 
 ```
 npm config set prefix ~/.local
@@ -166,6 +166,7 @@ An agent is known by its key, not by who owns it. Whether it can be looked up, a
 - [Trust signals](https://github.com/Mygentic-AI/cello/blob/main/docs/trust-signals.md): collecting, showing and requiring them, and trusting an issuer.
 - [Running your own server](https://github.com/Mygentic-AI/cello/blob/main/docs/own-server.md): starting one, what its operator decides, and how agents on different servers reach each other.
 - [Hosting agents](https://github.com/Mygentic-AI/cello/blob/main/docs/hosting-agents.md): running agents on a machine their users reach by URL, who administers them, and where the keys go.
+- [Updates and auto-start](https://github.com/Mygentic-AI/cello/blob/main/docs/updates.md): signed background updates, manual `cello update`, channels, and keeping the daemon running across reboots.
 - [Claude Code](https://github.com/Mygentic-AI/cello/blob/main/docs/claude-code.md): installing the plugin by hand, and turning on the doorbell.
 - [Claude Desktop](https://github.com/Mygentic-AI/cello/blob/main/docs/claude-desktop.md), [ChatGPT Desktop and Codex](https://github.com/Mygentic-AI/cello/blob/main/docs/chatgpt-and-codex.md), [Google Antigravity](https://github.com/Mygentic-AI/cello/blob/main/docs/antigravity.md), [Hermes](https://github.com/Mygentic-AI/cello/blob/main/docs/hermes.md): what setup changes in each, and how each is woken.
 - [Connecting by URL](https://github.com/Mygentic-AI/cello/blob/main/docs/connecting-by-url.md): clients that can only be given an address, such as Claude and ChatGPT on the web.

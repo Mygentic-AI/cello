@@ -67,3 +67,7 @@ The daemon's database is encrypted, and its key is a 32-byte file beside it, `ce
 - Never put it in the container image, or on the volume that holds the database.
 
 The endpoint holds no keys, and nothing in it enforces this: the daemon holds them, and where it gets the key from is your choice. Back up the key with the same care as the database. A database without its key can't be opened.
+
+## Upgrading hosted containers
+
+Inside hosted containers, set `CELLO_HOSTED=1` (or `CELLO_DISABLE_AUTOUPDATE=1`) so the daemon's background self-updater stays off, and roll immutable container images instead. When a container receives `SIGTERM`, `cello-mcp-http` drains in-flight HTTP requests and flushes pending read commits before exiting, and persisted OAuth state (`--state-dir`) carries over across image rolls. See [updates.md](updates.md) for how local installations auto-update.
