@@ -31,13 +31,41 @@ export interface ServiceStatus {
   label: string;
 }
 
-function xmlEscape(value: string): string {
+function assertNoControlChars(label: string, value: string): void {
+  // Reject XML 1.0 illegal control characters and newlines that could inject directives.
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x08\x0B\x0C\x0E-\x1F\r\n]/.test(value)) {
+    throw new Error(`Invalid control character in ${label}.`);
+  }
+}
+
+function xmlEscape(label: string, value: string): string {
+  assertNoControlChars(label, value);
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll("\"", "&quot;")
     .replaceAll("'", "&apos;");
+}
+
+function escapeSystemdExecArg(label: string, value: string): string {
+  assertNoControlChars(label, value);
+  const escaped = value
+    .replaceAll("\\", "\\\\")
+    .replaceAll("\"", "\\\"")
+    .replaceAll("%", "%%")
+    .replaceAll("$", () => "$$");
+  return `"${escaped}"`;
+}
+
+function escapeSystemdEnvPair(label: string, key: string, value: string): string {
+  assertNoControlChars(label, value);
+  const escaped = `${key}=${value}`
+    .replaceAll("\\", "\\\\")
+    .replaceAll("\"", "\\\"")
+    .replaceAll("%", "%%");
+  return `"${escaped}"`;
 }
 
 function defaultDaemonScript(): string {
@@ -69,18 +97,18 @@ export function renderLaunchAgentPlist(env: ServiceEnv = {}): string {
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${xmlEscape(MACOS_SERVICE_LABEL)}</string>
+  <string>${xmlEscape("label", MACOS_SERVICE_LABEL)}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${xmlEscape(nodePath)}</string>
-    <string>${xmlEscape(daemonScript)}</string>
+    <string>${xmlEscape("nodePath", nodePath)}</string>
+    <string>${xmlEscape("daemonScript", daemonScript)}</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>CELLO_HOME</key>
-    <string>${xmlEscape(home)}</string>
+    <string>${xmlEscape("celloHome", home)}</string>
     <key>PATH</key>
-    <string>${xmlEscape(pathEnv)}</string>
+    <string>${xmlEscape("pathEnv", pathEnv)}</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -89,9 +117,9 @@ export function renderLaunchAgentPlist(env: ServiceEnv = {}): string {
   <key>ThrottleInterval</key>
   <integer>5</integer>
   <key>StandardOutPath</key>
-  <string>${xmlEscape(log)}</string>
+  <string>${xmlEscape("logPath", log)}</string>
   <key>StandardErrorPath</key>
-  <string>${xmlEscape(log)}</string>
+  <string>${xmlEscape("logPath", log)}</string>
 </dict>
 </plist>
 `;
@@ -102,7 +130,6 @@ export function renderSystemdUnit(env: ServiceEnv = {}): string {
   const nodePath = env.nodePath ?? process.execPath;
   const daemonScript = env.daemonScript ?? defaultDaemonScript();
   const pathEnv = env.pathEnv ?? process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin";
-  const quote = (s: string): string => `"${s.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`;
 
   return `[Unit]
 Description=CELLO daemon
@@ -110,9 +137,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=${quote(nodePath)} ${quote(daemonScript)}
-Environment=CELLO_HOME=${quote(home)}
-Environment=PATH=${quote(pathEnv)}
+ExecStart=${escapeSystemdExecArg("nodePath", nodePath)} ${escapeSystemdExecArg("daemonScript", daemonScript)}
+Environment=${escapeSystemdEnvPair("celloHome", "CELLO_HOME", home)}
+Environment=${escapeSystemdEnvPair("pathEnv", "PATH", pathEnv)}
 Restart=always
 RestartSec=2
 

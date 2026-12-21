@@ -29,17 +29,27 @@ void describe("daemon service manager", () => {
     assert.match(plist, /alice &amp; bob\/\.cello/);
   });
 
-  void it("renders Linux systemd user unit with Restart=always", () => {
+  void it("renders Linux systemd user unit with Restart=always and proper escaping", () => {
     const unit = renderSystemdUnit({
-      celloHome: "/home/alice/.cello",
+      celloHome: "/home/alice 100%/.cello",
       nodePath: "/usr/bin/node",
-      daemonScript: "/usr/lib/node_modules/@cello-protocol/cli/dist/daemon/main.js",
+      daemonScript: "/usr/lib/$dir/main.js",
       pathEnv: "/usr/local/bin:/usr/bin",
     });
-    assert.match(unit, /ExecStart="\/usr\/bin\/node" "\/usr\/lib\/node_modules\/@cello-protocol\/cli\/dist\/daemon\/main\.js"/);
-    assert.match(unit, /Environment=CELLO_HOME="\/home\/alice\/\.cello"/);
+    assert.match(unit, /ExecStart="\/usr\/bin\/node" "\/usr\/lib\/\$\$dir\/main\.js"/);
+    assert.match(unit, /Environment="CELLO_HOME=\/home\/alice 100%%\/\.cello"/);
+    assert.match(unit, /Environment="PATH=\/usr\/local\/bin:\/usr\/bin"/);
     assert.match(unit, /Restart=always/);
     assert.match(unit, /RestartSec=2/);
+
+    assert.throws(
+      () => renderSystemdUnit({ celloHome: "/home/alice\nExecStart=/bin/evil" }),
+      /Invalid control character/,
+    );
+    assert.throws(
+      () => renderLaunchAgentPlist({ celloHome: "/home/alice\x00" }),
+      /Invalid control character/,
+    );
   });
 
   void it("enables, stops, and disables macOS LaunchAgent cleanly", () => {

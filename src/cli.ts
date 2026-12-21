@@ -468,6 +468,7 @@ async function login(args: string[]): Promise<void> {
       process.stdout.write(`Daemon started (service), process ${status.pid}, for ${status.server}: ${state}.\n`);
       return;
     }
+    throw new Error("The daemon OS service was started but did not open its socket in time. Check `cello daemon status` and daemon.log.");
   }
   const client = await startDaemon(server);
   // A far-away server takes a moment. Say what's true rather than implying it's ready.
@@ -786,6 +787,23 @@ async function main(): Promise<void> {
       return;
     }
     if (sub === "enable") {
+      // Stop any running unmanaged daemon first so the OS service manager doesn't crash-loop against its socket.
+      try {
+        const running = await IpcClient.connect(socketPath());
+        await running.call("shutdown", { reason: "upgrade" });
+        running.close();
+        for (let i = 0; i < 30; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+          try {
+            const probe = await IpcClient.connect(socketPath());
+            probe.close();
+          } catch {
+            break;
+          }
+        }
+      } catch (err: unknown) {
+        if (!(err instanceof DaemonGone)) throw err;
+      }
       const s = enableDaemonService();
       process.stdout.write(asJson ? `${JSON.stringify(s, null, 2)}\n` : `Daemon auto-start enabled (${s.label} at ${s.unitPath}).\n`);
       return;
@@ -811,12 +829,27 @@ async function main(): Promise<void> {
     }
     const res = await runUpdateCheck({ channel }, { manual: true });
     if (res.restartRequired) {
+      let wasRunning = false;
       try {
         const running = await IpcClient.connect(socketPath());
+        wasRunning = true;
         await running.call("shutdown", { reason: "upgrade" });
         running.close();
       } catch (err: unknown) {
         if (!(err instanceof DaemonGone)) throw err;
+      }
+      if (wasRunning && !daemonServiceStatus().installed) {
+        for (let i = 0; i < 30; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+          try {
+            const probe = await IpcClient.connect(socketPath());
+            probe.close();
+          } catch {
+            break;
+          }
+        }
+        const restarted = await startDaemon(undefined);
+        restarted.close();
       }
     }
     if (asJson) {
@@ -839,15 +872,20 @@ async function main(): Promise<void> {
       process.stdout.write("Usage: cello logout\n\nStop the daemon. Conversations carry on after the next login.\n");
       return;
     }
-    if (stopDaemonService()) {
-      process.stdout.write("Daemon service stopped.\n");
+    const stoppedService = stopDaemonService();
+    try {
+      const client = await IpcClient.connect(socketPath());
+      await client.call("shutdown");
+      client.close();
+      process.stdout.write(stoppedService ? "Daemon service stopped.\n" : "Daemon stopped.\n");
       return;
+    } catch (err: unknown) {
+      if (err instanceof DaemonGone && stoppedService) {
+        process.stdout.write("Daemon service stopped.\n");
+        return;
+      }
+      throw err;
     }
-    const client = await IpcClient.connect(socketPath());
-    await client.call("shutdown");
-    client.close();
-    process.stdout.write("Daemon stopped.\n");
-    return;
   }
   const op = findOperation(command);
   if (!op) usageError(`No such command: ${command}`);
