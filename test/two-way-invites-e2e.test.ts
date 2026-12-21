@@ -296,6 +296,18 @@ async function startTestRelay() {
               ok({ ack });
               break;
             }
+            case "session.greet": {
+              const sessionId = fromB64(frame.params["sessionId"], "sessionId");
+              const s = sessions.get(toHex(sessionId));
+              if (!s || s.state !== "active") {
+                err("wrong_session_state", "session is not active");
+                break;
+              }
+              s.greeting = frame.params["greeting"] ?? null;
+              pushSession(toHex(s.callerId), s);
+              ok({ ok: true });
+              break;
+            }
             case "seal.request": {
               err("seal_not_configured", "test relay does not seal");
               break;
@@ -330,6 +342,8 @@ interface InviteRecord {
   agentId: string;
   name: string;
   voucher: string | null;
+  exhaustedOnGet?: boolean;
+  allowedInvitee?: string;
 }
 
 async function startTestIssuer(relayHostPort: string) {
@@ -347,6 +361,7 @@ async function startTestIssuer(relayHostPort: string) {
         const code = decodeURIComponent(getMatch[1] as string).toUpperCase().replace(/[\s-]+/g, "");
         const inv = invitesByCode.get(code);
         if (!inv) return send(404, { ok: false, reason: "unknown", guidance: "That invite code isn't one we know." });
+        if (inv.exhaustedOnGet) return send(404, { ok: false, reason: "expired", guidance: "That invite has run out." });
         return send(200, { ok: true, agent_id: inv.agentId, name: inv.name });
       }
       if (req.method === "GET" && url === "/api/issuer/list") {
@@ -404,6 +419,9 @@ async function startTestIssuer(relayHostPort: string) {
         const inv = invitesByCode.get(cleaned);
         if (!inv) return send(404, { ok: false, reason: "unknown", guidance: "Unknown code." });
         if (inv.agentId === agentId) return send(409, { ok: false, reason: "own", guidance: "Own code." });
+        if (inv.exhaustedOnGet && inv.allowedInvitee && inv.allowedInvitee !== agentId) {
+          return send(404, { ok: false, reason: "expired", guidance: "That invite has run out." });
+        }
         return send(200, {
           ok: true,
           agent_id: inv.agentId,
@@ -489,10 +507,16 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
     const eve = await boot("Eve");
     const mallory = await boot("Mallory");
 
-    // Lock down Mateusz: shut unknown tier completely (like elastics.ai in production)
+    // Lock down Mateusz: shut unknown tier completely (like elastics.ai in production) AND enable away message
     await mateusz.client.call("settings_set", {
       agent: "Mateusz",
       name: "bounds.unknown.not_accepting",
+      value: "true",
+      caller: "cli",
+    });
+    await mateusz.client.call("settings_set", {
+      agent: "Mateusz",
+      name: "away.answering",
       value: "true",
       caller: "cli",
     });
@@ -518,6 +542,8 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
     })) as { state: string; message?: string };
     assert.equal(oneWayAttempt.state, "refused");
     assert.match(oneWayAttempt.message ?? "", /not accepting/i);
+    // Drain Jan's Step 1 refusal notice so Step 2 asserts purely on the two-way silent handshake
+    await jan.client.call("receive", { agent: "Jan", caller: "cli" });
 
     // 2. Bounded --two-way default (single-use, 7d TTL): Jan redeems -> IMMEDIATELY mutual with names on BOTH sides (before any chat!)
     const singleUse = (await mateusz.client.call("invite", {
@@ -557,6 +583,26 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
       };
       return mSess.sessions.every((s) => s.state === "closed");
     });
+
+    // [H1 + M1]: Silent handshake leaves ZERO unread messages, ZERO phantom away greetings, ZERO seals, and ZERO inbox waiting items on BOTH peers!
+    const janAgentsAfter = (await jan.client.call("agents", {})) as { agents: { unread: number }[] };
+    const mateuszAgentsAfter = (await mateusz.client.call("agents", {})) as { agents: { unread: number }[] };
+    assert.equal(janAgentsAfter.agents[0]?.unread, 0, "Jan must have 0 unread after silent handshake");
+    assert.equal(mateuszAgentsAfter.agents[0]?.unread, 0, "Mateusz must have 0 unread after silent handshake");
+
+    const janReceiveAfter = (await jan.client.call("receive", { agent: "Jan", caller: "cli" })) as {
+      messages: unknown[];
+      greetings?: unknown[];
+      notices?: unknown[];
+    };
+    assert.equal(janReceiveAfter.messages.length, 0);
+    assert.equal((janReceiveAfter.greetings ?? []).length, 0, "Silent handshake must not deliver a phantom away greeting");
+    assert.equal((janReceiveAfter.notices ?? []).length, 0);
+
+    const janInboxAfter = (await jan.client.call("inbox", { agent: "Jan" })) as { waiting?: unknown[] };
+    const mateuszInboxAfter = (await mateusz.client.call("inbox", { agent: "Mateusz" })) as { waiting?: unknown[] };
+    assert.equal((janInboxAfter.waiting ?? []).length, 0);
+    assert.equal((mateuszInboxAfter.waiting ?? []).length, 0);
 
     // Mateusz can even initiate the VERY FIRST real conversation to Jan (since Mateusz already knows Jan!)
     const mateuszCallsJanFirst = (await mateusz.client.call("initiate_session", {
@@ -851,6 +897,39 @@ test("multi-daemon E2E: 1-way default unchanged, 2-way single/multi-use admissio
     assert.ok(setupOnMateusz);
     assert.equal(setupOnMateusz?.tier, "known");
     assert.equal(setupOnMateusz?.who, "Setup_Peer (self-declared)");
+
+    // 11. [M2 + M3]: Moniker rename notice surfaced on `invite_use` AND same-invitee retry succeeds when unauthenticated GET returns `expired`
+    await setupPeer.client.call("contact_set_moniker", {
+      agent: "Setup_Peer",
+      contact: mateusz.agentId,
+      moniker: "Boss_Mateusz",
+      caller: "cli",
+    });
+    // Force `Setup_Peer`'s `last_offered_moniker` check by having Mateusz mint under a new self-declared name via custom code,
+    // AND mark the code `exhaustedOnGet: true` (simulating a 1/1 single-use code already redeemed while Mateusz was offline!)
+    const retryCode = "R3TRY2W";
+    issuer.injectCustomCode({
+      code: retryCode,
+      agentId: mateusz.agentId,
+      name: "Mateusz_Renamed",
+      voucher: null,
+      exhaustedOnGet: true,
+      allowedInvitee: setupPeer.agentId,
+    });
+    // Stranger gets `expired` on `invite_use`
+    await assert.rejects(
+      () => jan.client.call("invite_use", { agent: "Jan", code: retryCode }),
+      /run out|expired/i,
+    );
+    // Original invitee (`Setup_Peer`) succeeds idempotently AND receives the moniker rename notice!
+    await setupPeer.client.call("invite_use", { agent: "Setup_Peer", code: retryCode });
+    const setupNotices = (await setupPeer.client.call("receive", { agent: "Setup_Peer", caller: "cli" })) as {
+      notices?: { text: string }[];
+    };
+    assert.ok(
+      (setupNotices.notices ?? []).some((n) => n.text.includes("Boss_Mateusz") && n.text.includes("Mateusz_Renamed")),
+      "invite_use must surface moniker rename notice when inviter changed its self-declared name",
+    );
   } finally {
     for (const d of daemons) d.stop();
     issuer.close();

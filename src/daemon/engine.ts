@@ -84,7 +84,7 @@ import { InviteGrants } from "./invite-grants.ts";
 import { decodeVoucherWire, inspectInviteVoucher, openOfferBox, parseInviteTtl, parseInviteUses, sealOfferBox, signInviteVoucher, verifyInviteVoucher } from "./invite-voucher.ts";
 import type { ChannelHost } from "./channels.ts";
 import type { NotifierHost } from "./notifiers.ts";
-import { PlainTextServer, formatAddress, parseAddress, serverUrlFrom } from "./address.ts";
+import { PlainTextServer, formatAddress, isRemoteWsTargetAllowed, parseAddress, serverUrlFrom } from "./address.ts";
 import type { DiscoveryHooks } from "./discovery.ts";
 import { type ConnectedServer, ServerLink, ServerRefused, ServerUnreachable } from "./link.ts";
 import { logEvent } from "./log.ts";
@@ -336,14 +336,18 @@ export class Engine {
   // Below zero, so a channel's job can't share an id with an entry's.
   #nextChannelJob = 0;
   readonly #ackTimers = new Map<string, NodeJS.Timeout>();
+  readonly #promoTimers = new Map<string, NodeJS.Timeout>();
   readonly #rates = new Map<string, { max: number; window: number; limiter: OutboundRateLimiter }>();
   readonly #refusals = new Map<string, string>();
+  readonly #refusalCodes = new Map<string, RefusalCode>();
   readonly governance: Governance;
   readonly wallet: Wallet;
   readonly #keys: EncryptionKeys;
   readonly #presented: PresentedStore;
   readonly #inviteGrants: InviteGrants;
   readonly #offerVouchers = new Map<string, Uint8Array>();
+  readonly #voucherPromoted = new Set<string>();
+  readonly #timedOutHandshakes = new Set<string>();
   readonly #keyBusy = new Set<string>();
   readonly #issuerOutboxBusy = new Set<string>();
   readonly #away: Away;
@@ -495,6 +499,8 @@ export class Engine {
     clearInterval(this.#positionCheck);
     clearTimeout(this.#standbyCheck);
     for (const timer of this.#ackTimers.values()) clearTimeout(timer);
+    for (const timer of this.#promoTimers.values()) clearTimeout(timer);
+    this.#promoTimers.clear();
     this.#screening.stop();
     this.#outbound.stop();
     this.#link.stop();
@@ -767,7 +773,7 @@ export class Engine {
 
   // The way to the server a new call goes to, ready to use, or a failure naming why not.
   // The caller of this holds the route open, and lets go with #doneOpening.
-  async #reach(agent: AgentContext, url: string | undefined): Promise<Route> {
+  async #reach(agent: AgentContext, url: string | undefined, timeoutMs = INITIATE_WAIT_MS): Promise<Route> {
     const home = (): Route => {
       this.#home.opening++;
       return this.#home;
@@ -777,7 +783,7 @@ export class Engine {
     route.opening++;
     route.wanted.add(agent.hex);
     try {
-      const deadline = Date.now() + INITIATE_WAIT_MS;
+      const deadline = Date.now() + timeoutMs;
       while (!route.server && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
       if (!route.server) throw new LocalError("server_unreachable", `can't reach ${url}: ${route.link.problem ?? "it didn't answer"}`);
       // This daemon's own server under another address. It's where these agents already live.
@@ -787,7 +793,7 @@ export class Engine {
         return home();
       }
       let timer: NodeJS.Timeout | undefined;
-      const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new LocalError("server_unreachable", `${url} didn't take this agent's proof of identity in time`)), INITIATE_WAIT_MS); });
+      const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new LocalError("server_unreachable", `${url} didn't take this agent's proof of identity in time`)), timeoutMs); });
       try {
         await Promise.race([this.#call(() => this.#visit(route, agent)), late]);
       } finally {
@@ -1093,8 +1099,8 @@ export class Engine {
       }
     }
     local = this.#store.session(agent.signer.id, sessionId) as SessionRow;
-    if (local.role === "caller" && wire.greeting && local.session_key) await this.#onGreeting(agent, local, wire.greeting);
-    if (local.role === "callee" && local.state === "active") await this.#greetIfDue(agent, local);
+    if (local.role === "caller" && wire.greeting && local.session_key && local.silent_handshake !== 1) await this.#onGreeting(agent, local, wire.greeting);
+    if (local.role === "callee" && local.state === "active" && !this.#voucherPromoted.has(agent.hex + toHex(sessionId))) await this.#greetIfDue(agent, local);
     if (local.state === "active" || local.state === "closed") {
       const hasWork = wire.tip > local.verified_position || this.#store.pendingEntries(agent.signer.id, sessionId).length > 0 || local.fault !== null || local.delivered_through < this.#latestFromPeer(agent, local) || (local.delivered_through > 0 && Math.min(this.#screenedThrough(agent, local), local.delivered_through) > local.acked_screened);
       if (hasWork) await this.#settle(agent, local);
@@ -1142,8 +1148,11 @@ export class Engine {
       }
     }
     this.#refusals.set(agent.hex + sessionHex, sentence);
+    if (refusalCode) this.#refusalCodes.set(agent.hex + sessionHex, refusalCode);
     logEvent("session.was_refused", { agent: agent.hex, session: sessionHex });
-    this.#notify(agent, local.session_id, `${toHex(local.counterparty_id)} refused this conversation: ${sentence}`);
+    if (local.silent_handshake !== 1) {
+      this.#notify(agent, local.session_id, `${toHex(local.counterparty_id)} refused this conversation: ${sentence}`);
+    }
     this.#activation.get(agent.hex + sessionHex)?.();
   }
 
@@ -1225,6 +1234,7 @@ export class Engine {
       }
       if (admitted === "promoted") {
         this.governance.reach.forgetRefusal(agent.signer.id, fields.callerId);
+        this.#voucherPromoted.add(agent.hex + toHex(fields.sessionId));
       }
     }
     const own = await generateSessionEphemeral();
@@ -1282,7 +1292,9 @@ export class Engine {
     this.#store.updateSession(agent.signer.id, local.session_id, { state: "closed", fault: "signals_refused", x25519_secret: null, mlkem_seed: null });
     this.#refusals.set(agent.hex + sessionHex, sentence);
     logEvent("session.outbound_rule_declined", { agent: agent.hex, session: sessionHex });
-    this.#notify(agent, local.session_id, sentence);
+    if (local.silent_handshake !== 1) {
+      this.#notify(agent, local.session_id, sentence);
+    }
     this.#activation.get(agent.hex + sessionHex)?.();
   }
 
@@ -1378,9 +1390,14 @@ export class Engine {
       assignment = result.assignment;
     }
     await this.#activate(agent, local, JSON.parse(local.confirm as string) as WireSigned, assignment, local.salt as Uint8Array);
-    this.#offerVouchers.delete(agent.hex + toHex(local.session_id));
+    const sessionHex = toHex(local.session_id);
+    this.#offerVouchers.delete(agent.hex + sessionHex);
     if (this.governance.contacts.get(agent.signer.id, local.counterparty_id)?.inbound_voucher) {
       this.governance.contacts.put(agent.signer.id, local.counterparty_id, { inbound_voucher: null });
+    }
+    // If a silent voucher handshake finished activating after the caller's wait window already timed out, close it cleanly so no slot leaks.
+    if (local.silent_handshake === 1 && this.#timedOutHandshakes.delete(agent.hex + sessionHex)) {
+      this.#background("late silent handshake close", this.#lane(agent.hex, sessionHex, () => this.#closeInLane(agent, sessionHex, false, true).then(() => undefined, () => undefined)));
     }
   }
 
@@ -1393,6 +1410,30 @@ export class Engine {
     if (!peerSalt) throw new Error("the counterparty's salt didn't decrypt, so the two sides hold different keys");
     this.#takeOfferedName(agent, local, local.session_key as Uint8Array, confirm.fields.sealedName);
     await this.#activate(agent, local, wireConfirm, wireAssignment, deriveSessionSalt(local.own_salt as Uint8Array, peerSalt));
+    const promoKey = agent.hex + toHex(local.session_id);
+    if (this.#voucherPromoted.has(promoKey)) {
+      // Defer `session_started` and away-greeting by 250ms on voucher-promoted sessions: a 0-message `invite-use` handshake
+      // sends `EntryKind.close` at position 1 immediately after confirm and cancels this timer with zero noise or phantom greetings.
+      const sessionHex = toHex(local.session_id);
+      const timer = setTimeout(() => {
+        this.#promoTimers.delete(promoKey);
+        this.#voucherPromoted.delete(promoKey);
+        this.#background("deferred voucher session start", this.#lane(agent.hex, sessionHex, async () => {
+          const fresh = this.#store.session(agent.signer.id, local.session_id);
+          if (!fresh || fresh.state !== "active" || fresh.silent_handshake === 1 || fresh.peer_closed === 1) return;
+          const peerHex = toHex(fresh.counterparty_id);
+          const admission = this.governance.admissionFor(agent.signer.id, peerHex, this.governance.contacts.tierOf(agent.signer.id, fresh.counterparty_id));
+          this.#events.ring(agent.hex, { type: "session_started", agent: agent.name, session_id: sessionHex, from_id: peerHex, ...admission });
+          if (!this.#events.reachable(agent.hex) && this.governance.reach.setting(agent.signer.id, "away.answering") === "true") {
+            this.#away.startVisit(agent.signer.id, fresh.session_id);
+            await this.#greetIfDue(agent, fresh);
+          }
+        }));
+      }, 250);
+      timer.unref?.();
+      this.#promoTimers.set(promoKey, timer);
+      return;
+    }
     if (!this.#events.reachable(agent.hex) && this.governance.reach.setting(agent.signer.id, "away.answering") === "true") this.#away.startVisit(agent.signer.id, local.session_id);
   }
 
@@ -1437,6 +1478,10 @@ export class Engine {
       await this.#link.call("session.greet", { agent: toB64(agent.signer.id), sessionId: toB64(local.session_id), greeting: JSON.parse(wire) });
     } catch (err: unknown) {
       if (err instanceof ServerUnreachable) return;
+      if (err instanceof ServerRefused && (err.code === "wrong_session_state" || err.code === "conversation_stopped")) {
+        this.#away.setVisit(agent.signer.id, local.session_id, "not_sent");
+        return;
+      }
       throw err;
     }
     this.#away.setVisit(agent.signer.id, local.session_id, "sent");
@@ -1553,8 +1598,10 @@ export class Engine {
     const sessionHex = toHex(local.session_id);
     const peerHex = toHex(local.counterparty_id);
     logEvent("session.active", { agent: agent.hex, session: sessionHex });
-    const admission = local.role === "callee" ? this.governance.admissionFor(agent.signer.id, peerHex, this.governance.contacts.tierOf(agent.signer.id, local.counterparty_id)) : {};
-    this.#events.ring(agent.hex, { type: "session_started", agent: agent.name, session_id: sessionHex, from_id: peerHex, ...admission });
+    if (local.silent_handshake !== 1 && !(local.role === "callee" && this.#voucherPromoted.has(agent.hex + sessionHex))) {
+      const admission = local.role === "callee" ? this.governance.admissionFor(agent.signer.id, peerHex, this.governance.contacts.tierOf(agent.signer.id, local.counterparty_id)) : {};
+      this.#events.ring(agent.hex, { type: "session_started", agent: agent.name, session_id: sessionHex, from_id: peerHex, ...admission });
+    }
     this.#activation.get(agent.hex + sessionHex)?.();
   }
 
@@ -1747,6 +1794,26 @@ export class Engine {
     const ownClosed = local.own_closed === 1 || (closing && fromMe);
     const peerClosed = local.peer_closed === 1 || (closing && !fromMe);
     const nowClosed = ownClosed && peerClosed;
+    const zeroMsgCalleeClose = closing && !fromMe && position === 1 && local.role === "callee" && !this.#store.lastOwnEntry(agent.signer.id, local.session_id);
+    const silentHandshake = local.silent_handshake === 1 || zeroMsgCalleeClose;
+    const promoKey = agent.hex + toHex(local.session_id);
+    const pendingPromoTimer = this.#promoTimers.get(promoKey);
+    if (pendingPromoTimer) {
+      clearTimeout(pendingPromoTimer);
+      this.#promoTimers.delete(promoKey);
+      this.#voucherPromoted.delete(promoKey);
+      // Real first message arrived before the 250ms deferred promotion timer fired (e.g. `cello setup --invite` hello):
+      // emit `session_started` and start any away visit before delivering the message.
+      if (!zeroMsgCalleeClose && local.role === "callee") {
+        const peerHex = toHex(local.counterparty_id);
+        const admission = this.governance.admissionFor(agent.signer.id, peerHex, this.governance.contacts.tierOf(agent.signer.id, local.counterparty_id));
+        this.#events.ring(agent.hex, { type: "session_started", agent: agent.name, session_id: toHex(local.session_id), from_id: peerHex, ...admission });
+        if (!this.#events.reachable(agent.hex) && this.governance.reach.setting(agent.signer.id, "away.answering") === "true") {
+          this.#away.startVisit(agent.signer.id, local.session_id);
+          await this.#greetIfDue(agent, local);
+        }
+      }
+    }
     // The words are this daemon's, not the other side's. A close by hand doesn't carry the mark, so it doesn't get them.
     const closedOnGreeting = closing && !fromMe && local.role === "caller" && parseBody(body as Uint8Array)?.one_message === true && !this.#store.lastPeerEntry(agent.signer.id, local.session_id) && (this.#away.greeting(agent.signer.id, local.session_id)?.verdict ?? "rejected") !== "rejected";
     const counted = !fromMe && !closing && !unverifiable ? this.#countBytes(agent, local, (body as Uint8Array).length, landing.ack.time) : undefined;
@@ -1771,11 +1838,17 @@ export class Engine {
           if (unverifiable) {
             this.#store.markWithheld(this.#store.entryIdAt(agent.signer.id, local.session_id, position) as number, JSON.stringify({ delivered: null, findings: [], reason: UNVERIFIABLE_REASON, score: null, ran: { deterministic: false, model: false } }));
             this.#store.addEvidence({ agent_id: agent.signer.id, session_id: local.session_id, kind: "unverifiable_text", position, entry: JSON.stringify(item.entry), ack: JSON.stringify(item.ack), other_ack: null, ciphertext: unverifiable });
+          } else if (counted?.withheld) {
+            this.#store.markWithheld(this.#store.entryIdAt(agent.signer.id, local.session_id, position) as number, JSON.stringify({ delivered: null, findings: [], reason: BYTE_LIMIT_REASON, score: null, ran: { deterministic: false, model: false, model_failed_copies: 0 } } satisfies VerdictDetail));
+          } else if (silentHandshake && closing) {
+            const entryId = this.#store.entryIdAt(agent.signer.id, local.session_id, position) as number;
+            this.#store.setVerdict(entryId, "allow", JSON.stringify({ delivered: "", findings: [], reason: null, score: null, ran: { deterministic: true, model: false, model_failed_copies: 0 } } satisfies VerdictDetail));
           }
-          if (counted?.withheld) this.#store.markWithheld(this.#store.entryIdAt(agent.signer.id, local.session_id, position) as number, JSON.stringify({ delivered: null, findings: [], reason: BYTE_LIMIT_REASON, score: null, ran: { deterministic: false, model: false, model_failed_copies: 0 } } satisfies VerdictDetail));
         }
         this.#store.updateSession(agent.signer.id, local.session_id, {
           ...(counted ? { bytes_received: counted.total, bytes_told: counted.told } : {}),
+          ...(silentHandshake ? { silent_handshake: 1 } : {}),
+          ...(silentHandshake && !fromMe && closing ? { read_position: position } : {}),
           last_activity_at: landing.ack.time,
           verified_position: position,
           own_closed: ownClosed ? 1 : 0,
@@ -1798,23 +1871,28 @@ export class Engine {
       logEvent("session.unverifiable_text", { agent: agent.hex, session: sessionHex, position });
       this.#notify(agent, local.session_id, `The message at position ${position} from ${this.#who(agent, local)} isn't what its author signed, so it wasn't delivered. The bytes are kept (see evidence), and this agent's signed delivery ack lists it as refused. Later messages can still be read.`);
     }
-    if (!fromMe && !counted?.withheld && !unverifiable) {
+    if (!fromMe && !counted?.withheld && !unverifiable && !(silentHandshake && closing)) {
       const entryId = this.#store.entryIdAt(agent.signer.id, local.session_id, position) as number;
       this.#screening.add({ entryId, agentHex: agent.hex, sessionHex, position, senderHex: toHex(local.counterparty_id), bytes: (body as Uint8Array).length, arrived: Date.now() });
     }
-    if (closedOnGreeting) this.#notify(agent, local.session_id, ONE_MESSAGE_LINE);
+    if (closedOnGreeting && !silentHandshake) this.#notify(agent, local.session_id, ONE_MESSAGE_LINE);
+    if (zeroMsgCalleeClose && this.#away.visit(agent.signer.id, local.session_id)) {
+      this.#away.setVisit(agent.signer.id, local.session_id, "closed");
+    }
     // Queued, not awaited: this lane is the one running now.
     if (!fromMe && !closing && local.role === "callee" && this.#away.visit(agent.signer.id, local.session_id)?.state === "sent") {
       this.#background("one-message close", this.#lane(agent.hex, sessionHex, () => this.#closeVisit(agent, local.session_id)));
     }
     // Zero-message handshake close: when a caller opens a session (e.g. a two-way invite voucher + name handshake) and closes
-    // immediately at position 1 with zero messages sent, echo the close so neither side is left holding a half-open session slot.
-    if (closing && !fromMe && position === 1 && local.role === "callee" && !ownClosed) {
-      this.#background("zero-message handshake close", this.#lane(agent.hex, sessionHex, () => this.#closeInLane(agent, sessionHex).then(() => undefined, () => undefined)));
+    // immediately at position 1 with zero messages sent, echo the close without sealing so neither side holds a half-open slot or unread entry.
+    if (zeroMsgCalleeClose && !ownClosed) {
+      this.#background("zero-message handshake close", this.#lane(agent.hex, sessionHex, () => this.#closeInLane(agent, sessionHex, false, true).then(() => undefined, () => undefined)));
     }
     if (nowClosed && local.state !== "closed") {
       logEvent("session.closed", { agent: agent.hex, session: sessionHex });
-      this.#events.ring(agent.hex, { ...bell, type: "session_closed" });
+      if (!silentHandshake) {
+        this.#events.ring(agent.hex, { ...bell, type: "session_closed" });
+      }
     }
     const written = counted?.withheld || unverifiable ? null : parseBody(body as Uint8Array);
     const due = !closing && written?.signal === "standby" ? standbyDue(written.est_minutes, landing.ack.time) : undefined;
@@ -2506,9 +2584,9 @@ export class Engine {
     throw new LocalError(outcome.code, outcome.message);
   }
 
-  async close(agentHex: string, sessionHex: string): Promise<unknown> {
+  async close(agentHex: string, sessionHex: string, opts: { skipSeal?: boolean } = {}): Promise<unknown> {
     const agent = this.#requireAgent(agentHex);
-    return this.#lane(agentHex, sessionHex, () => this.#closeInLane(agent, sessionHex));
+    return this.#lane(agentHex, sessionHex, () => this.#closeInLane(agent, sessionHex, false, opts.skipSeal === true));
   }
 
   // Closing a call nobody has answered takes it back. The server drops it, so the agent called never sees the call or the
@@ -2534,23 +2612,26 @@ export class Engine {
     return { closed: true, state: "closed", withdrawn: true, message: "Nobody had answered, so the conversation is withdrawn: the agent you asked won't be shown it, even if their daemon comes back. Nothing was said, so there is nothing to seal." };
   }
 
-  async #closeInLane(agent: AgentContext, sessionHex: string, oneMessage = false): Promise<unknown> {
+  async #closeInLane(agent: AgentContext, sessionHex: string, oneMessage = false, skipSeal = false): Promise<unknown> {
     const local = this.#requireSession(agent, sessionHex);
     if (local.own_closed || local.state === "closed") return { closed: true, state: local.state };
     this.#refuseIfStopped(agent, this.#urlOf(local));
     if (local.state === "offered" && local.role === "caller") return this.#withdraw(agent, local);
     if (local.state !== "active") throw new LocalError("session_not_active", `this session is ${local.state}`);
+    const omitSeal = skipSeal || local.silent_handshake === 1;
     await this.#resendPending(agent, local);
     // Their close is an entry too, and it isn't a message anyone could have read.
     const lastPeer = this.#store.lastPeerEntry(agent.signer.id, local.session_id);
     const theirCloseUnread = local.peer_closed === 1 && lastPeer !== undefined && (lastPeer.position as number) > local.read_position;
     const neverRead = this.#store.unreadCount(agent.signer.id, local.session_id, local.read_position) - (theirCloseUnread ? 1 : 0);
-    // Durable before the close goes, so a crash anywhere after this still ends in a seal.
-    this.#store.addSealWant(agent.signer.id, local.session_id, SEAL_EVERYTHING_HELD);
+    // Durable before the close goes, so a crash anywhere after this still ends in a seal (skipped on 0-message silent handshakes).
+    if (!omitSeal) {
+      this.#store.addSealWant(agent.signer.id, local.session_id, SEAL_EVERYTHING_HELD);
+    }
     const body: Body = { n: new Uint8Array(randomBytes(16)), text: "", signal: null, est_minutes: null, ...(oneMessage ? { one_message: true as const } : {}) };
     const outcome = await this.#append(agent, this.#store.session(agent.signer.id, local.session_id) as SessionRow, EntryKind.close, EntryMode.notice, body);
     const report = await this.#reportSend(agent, local, outcome) as { sent: boolean };
-    const seal = report.sent ? await this.#sealAfterClose(agent, local.session_id) : notSealedYet("the close hasn't reached the server");
+    const seal = omitSeal ? null : report.sent ? await this.#sealAfterClose(agent, local.session_id) : notSealedYet("the close hasn't reached the server");
     const fresh = this.#store.session(agent.signer.id, local.session_id) as SessionRow;
     return { closed: report.sent, state: fresh.state, peer_closed: fresh.peer_closed === 1, seal, ...report, ...(report.sent && neverRead > 0 ? { unread_count: neverRead, unread_warning: unreadWarning(neverRead, sessionHex) } : {}) };
   }
@@ -2973,7 +3054,8 @@ export class Engine {
     });
     this.governance.contactAdd(agent.signer.id, agent.hex, { contact: used.agentId });
     const inviterBytes = new Uint8Array(Buffer.from(used.agentId, "hex"));
-    this.governance.contacts.noteOfferedName(agent.signer.id, inviterBytes, used.name);
+    const renamed = this.governance.contacts.noteOfferedName(agent.signer.id, inviterBytes, used.name);
+    if (renamed) this.#notify(agent, null, renamed);
     const decodedBytes = used.voucher ? decodeVoucherWire(used.voucher) : null;
     const validVoucher = decodedBytes && inspectInviteVoucher(decodedBytes, inviterBytes) ? decodedBytes : null;
     let mutualStatus: "connected" | "deferred_offline" | "deferred_signals" | "refused" | undefined;
@@ -2994,6 +3076,25 @@ export class Engine {
     };
   }
 
+  async #closeSilentHandshake(agent: AgentContext, sessionHex: string, sessionIdBytes: Uint8Array): Promise<void> {
+    await this.close(agent.hex, sessionHex, { skipSeal: true }).catch(() => undefined);
+    const closeDeadline = Date.now() + 500;
+    while (Date.now() < closeDeadline && this.#store.session(agent.signer.id, sessionIdBytes)?.state !== "closed") {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  #classifySilentNonActive(agent: AgentContext, targetId: Uint8Array, sessionHex: string | undefined, refusalCode: RefusalCode | undefined): "deferred_offline" | "deferred_signals" | "refused" {
+    const stillArmed = Boolean(this.governance.contacts.get(agent.signer.id, targetId)?.inbound_voucher);
+    if (!stillArmed) return "refused";
+    if (refusalCode === "signals_required") return "deferred_signals";
+    if (sessionHex) {
+      const row = this.#store.session(agent.signer.id, parseHex(sessionHex, 16, "session_id"));
+      if (row?.fault === "signals_refused") return "deferred_signals";
+    }
+    return "deferred_offline";
+  }
+
   async #handshakeInviteVoucher(
     agent: AgentContext,
     targetAddress: string,
@@ -3003,47 +3104,77 @@ export class Engine {
     let route: Route;
     try {
       const parsed = parseAddress(targetAddress);
-      route = await this.#reach(agent, parsed.server);
+      if (!isRemoteWsTargetAllowed(this.#url, parsed.server)) {
+        return "deferred_offline";
+      }
+      route = await this.#reach(agent, parsed.server, 3_000);
     } catch {
       return "deferred_offline";
     }
-    let started: { session_id?: string; state?: string; [ONCE_WRITTEN]?: () => void };
+
     try {
-      started = (await this.#initiateOn(agent, route, targetId, undefined, 4, true)) as typeof started;
-    } catch {
-      return "deferred_offline";
+      let started: { session_id?: string; state?: string; refusal_code?: RefusalCode };
+      try {
+        started = (await this.#initiateOn(agent, route, targetId, undefined, 4, true)) as typeof started;
+      } catch (err: unknown) {
+        if (err instanceof LocalError && (err.code === "too_many_signals" || err.code === "signals_too_big")) {
+          try {
+            started = (await this.#initiateOn(agent, route, targetId, "none", 4, true)) as typeof started;
+          } catch {
+            return "deferred_offline";
+          }
+        } else {
+          return "deferred_offline";
+        }
+      }
+
+      const sessionHex = started.session_id;
+      if (started.state === "active" && sessionHex) {
+        await this.#closeSilentHandshake(agent, sessionHex, parseHex(sessionHex, 16, "session_id"));
+        return "connected";
+      }
+
+      if (started.state === "waiting" && sessionHex) {
+        const sessionIdBytes = parseHex(sessionHex, 16, "session_id");
+        let needsSettleWait = false;
+        try {
+          const res = (await this.close(agent.hex, sessionHex, { skipSeal: true })) as { withdrawn?: boolean };
+          if (res.withdrawn === false) needsSettleWait = true;
+        } catch (err: unknown) {
+          if (err instanceof LocalError && err.code === "session_not_active") {
+            needsSettleWait = true;
+          }
+        }
+        if (needsSettleWait) {
+          // Callee answered or refused right as we withdrew: wait deterministically for `#activation` (up to 2.5s).
+          let current = this.#store.session(agent.signer.id, sessionIdBytes);
+          if (current && current.state !== "active" && current.state !== "closed") {
+            let timer: NodeJS.Timeout | undefined;
+            const settled = new Promise<void>((resolve) => this.#activation.set(agent.hex + sessionHex, resolve));
+            await Promise.race([settled, new Promise<void>((r) => { timer = setTimeout(r, 2_500); })]);
+            clearTimeout(timer);
+            this.#activation.delete(agent.hex + sessionHex);
+            current = this.#store.session(agent.signer.id, sessionIdBytes);
+          }
+          const lateRefusalCode = this.#refusalCodes.get(agent.hex + sessionHex);
+          this.#refusalCodes.delete(agent.hex + sessionHex);
+          this.#refusals.delete(agent.hex + sessionHex);
+          if (current?.state === "active") {
+            await this.#closeSilentHandshake(agent, sessionHex, sessionIdBytes);
+            return "connected";
+          }
+          if (current && current.state !== "closed") {
+            this.#timedOutHandshakes.add(agent.hex + sessionHex);
+          }
+          return this.#classifySilentNonActive(agent, targetId, sessionHex, lateRefusalCode);
+        }
+        return "deferred_offline";
+      }
+
+      return this.#classifySilentNonActive(agent, targetId, sessionHex, started.refusal_code);
     } finally {
       this.#doneOpening(route);
     }
-
-    const sessionHex = started.session_id;
-    if (started.state === "active" && sessionHex) {
-      await this.close(agent.hex, sessionHex).catch(() => undefined);
-      const sessionIdBytes = parseHex(sessionHex, 16, "session_id");
-      const closeDeadline = Date.now() + 500;
-      while (Date.now() < closeDeadline && this.#store.session(agent.signer.id, sessionIdBytes)?.state !== "closed") {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      return "connected";
-    }
-    if (started.state === "waiting" && sessionHex) {
-      try {
-        await this.close(agent.hex, sessionHex);
-      } catch (err: unknown) {
-        // Callee answered right as we withdrew (`session_not_active`): wait briefly for activation, then close cleanly.
-        if (err instanceof LocalError && err.code === "session_not_active") {
-          await new Promise((r) => setTimeout(r, 300));
-          const now = this.#store.session(agent.signer.id, parseHex(sessionHex, 16, "session_id"));
-          if (now?.state === "active") {
-            await this.close(agent.hex, sessionHex).catch(() => undefined);
-            return "connected";
-          }
-        }
-      }
-      return "deferred_offline";
-    }
-    const stillArmed = Boolean(this.governance.contacts.get(agent.signer.id, targetId)?.inbound_voucher);
-    return stillArmed ? "deferred_signals" : "refused";
   }
 
   // What setup does for an agent. Run again, it changes nothing: a code isn't spent on an agent that already has its signal.
@@ -3302,12 +3433,15 @@ export class Engine {
         x25519_secret: own.secretKey,
         mlkem_seed: own.mlKemSeed,
         server_url: route.home ? null : route.url,
+        ...(silentHandshake ? { silent_handshake: 1 } : {}),
       });
       this.#presented.put(agent.signer.id, sessionId, "caller", sentSignalFiles ? presented.files : []);
       await this.#call(() => route.link.call("session.offer", { agent: toB64(agent.signer.id), offer }));
     });
     const signalsInfo = { signals_sent: sentSignalFiles ? presented.files.length : 0, ...(signalsNote ? { signals_note: signalsNote } : {}) };
-    this.governance.engaged(agent.signer.id, targetId, "initiated");
+    if (!silentHandshake) {
+      this.governance.engaged(agent.signer.id, targetId, "initiated");
+    }
     let timer: NodeJS.Timeout | undefined;
     // A caller that only wants to know whether the other side is there now (setup's hello) can wait less than the default.
     const waitSeconds = waitFor !== undefined && waitFor > 0 ? Math.min(waitFor, INITIATE_WAIT_MS / 1000) : INITIATE_WAIT_MS / 1000;
@@ -3316,9 +3450,11 @@ export class Engine {
     this.#activation.delete(agent.hex + sessionHex);
     const state = (this.#store.session(agent.signer.id, sessionId) as SessionRow).state;
     const refused = this.#refusals.get(agent.hex + sessionHex);
+    const refusalCode = this.#refusalCodes.get(agent.hex + sessionHex);
     if (refused) {
       this.#refusals.delete(agent.hex + sessionHex);
-      return { session_id: sessionHex, state: "refused", message: refused, ...signalsInfo };
+      this.#refusalCodes.delete(agent.hex + sessionHex);
+      return { session_id: sessionHex, state: "refused", message: refused, ...(silentHandshake && refusalCode ? { refusal_code: refusalCode } : {}), ...signalsInfo };
     }
     if (state === "active") {
       if (silentHandshake) {

@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   peer_screened_through INTEGER NOT NULL DEFAULT 0,
   peer_eta_told     INTEGER NOT NULL DEFAULT 0,
   server_url        TEXT, -- The server hosting this conversation, when it isn't this daemon's own.
+  silent_handshake  INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (agent_id, session_id)
 );
 
@@ -202,6 +203,7 @@ export interface SessionRow {
   // The server's time on the last entry from either side, so quiet is measured the same after any downtime.
   last_activity_at: number;
   server_url: string | null;
+  silent_handshake: number;
 }
 
 export interface EntryRow {
@@ -280,6 +282,7 @@ export class Store {
     this.#addColumn("sessions", "server_url", "TEXT");
     this.#addColumn("agents", "removed", "INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("sessions", "frozen", "INTEGER NOT NULL DEFAULT 0");
+    this.#addColumn("sessions", "silent_handshake", "INTEGER NOT NULL DEFAULT 0");
     // An agent still getting its first signal. It doesn't try to register until it has one.
     this.#addColumn("agents", "awaiting_signal", "INTEGER NOT NULL DEFAULT 0");
   }

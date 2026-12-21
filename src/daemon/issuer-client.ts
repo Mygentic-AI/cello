@@ -206,12 +206,20 @@ export class IssuerClient {
   // `before` runs once the public lookup has named the inviting agent, and before the signed use, which the issuer records and
   // tells the inviter about. It may refuse (a blocked inviter), and then nothing is recorded anywhere.
   async inviteUse(agent: AgentKeys, code: string, name: string, before: (inviterHex: string) => void = () => undefined): Promise<{ agentId: string; address: string; name: string; voucher: string | null }> {
-    const looked = await this.#lookupInvite(code);
-    before(looked);
+    let looked: string | null = null;
+    try {
+      looked = await this.#lookupInvite(code);
+      before(looked);
+    } catch (err: unknown) {
+      // A single-use two-way code reports `expired` on unauthenticated GET once redeemed, while authenticated `invites/use`
+      // remains idempotent for the original invitee (returning 404 `expired` with zero side effects for everyone else).
+      if (!(err instanceof IssuerRefused && err.reason === "expired")) throw err;
+    }
     const answer = await this.#ask("invites/use", "invite_use", agent, { code, target: null, holder: null, holderSignal: null }, undefined, { name });
     const id = answer["agent_id"], address = answer["address"], inviter = answer["name"];
     if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id) || typeof address !== "string" || typeof inviter !== "string") throw new IssuerUnreachable(`${this.#base.origin} answered without the inviting agent`);
-    if (id !== looked) throw new IssuerUnreachable(`${this.#base.origin} named a different agent for that code than its lookup did`);
+    if (looked !== null && id !== looked) throw new IssuerUnreachable(`${this.#base.origin} named a different agent for that code than its lookup did`);
+    if (looked === null) before(id);
     // The address is dialled for the hello, so it must name the same agent the contact is added for: an issuer can't point the
     // hello, and the signals that go with it, at anyone else.
     if (address.slice(0, address.includes("@") ? address.indexOf("@") : address.length).toLowerCase() !== id) throw new IssuerUnreachable(`${this.#base.origin} answered with an address for a different agent than the one it named`);

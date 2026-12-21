@@ -1,7 +1,7 @@
 // An address decides where this machine connects and whether that's encrypted, and a mistake wouldn't show in a working run.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PlainTextServer, formatAddress, parseAddress, serverUrlFrom } from "../src/daemon/address.ts";
+import { PlainTextServer, formatAddress, isRemoteWsTargetAllowed, parseAddress, serverUrlFrom } from "../src/daemon/address.ts";
 
 const id = "ab".repeat(32);
 
@@ -36,4 +36,12 @@ test("a key alone means this daemon's own server, and nonsense is refused", () =
   for (const bad of [`${id}@`, `${id}@has space`, `${id}@http://example.com`, `${id}@a/b`]) {
     assert.throws(() => parseAddress(bad), RangeError, bad);
   }
+});
+
+test("a wss:// daemon refuses plain ws:// loopback targets in background voucher handshakes", () => {
+  assert.equal(isRemoteWsTargetAllowed("wss://server.celloprotocol.com/v1", undefined), true);
+  assert.equal(isRemoteWsTargetAllowed("wss://server.celloprotocol.com/v1", "wss://other.celloprotocol.com/v1"), true);
+  assert.equal(isRemoteWsTargetAllowed("wss://server.celloprotocol.com/v1", "ws://127.0.0.1:9222/v1"), false);
+  assert.equal(isRemoteWsTargetAllowed("wss://server.celloprotocol.com/v1", "ws://localhost:8080/v1"), false);
+  assert.equal(isRemoteWsTargetAllowed("ws://127.0.0.1:18400/v1", "ws://127.0.0.1:18401/v1"), true);
 });

@@ -38,3 +38,16 @@ export function formatAddress(id: string, serverUrl: string): string {
   const short = host !== undefined && SHORT_HOST.test(host) && serverUrlFrom(host) === serverUrl;
   return `${id}@${short ? host : serverUrl}`;
 }
+
+// A daemon connected to an encrypted wss:// server must never let an external address steer background dials onto plain ws:// loopback.
+export function isRemoteWsTargetAllowed(ownServerUrl: string, targetServerUrl: string | undefined): boolean {
+  if (!targetServerUrl) return true;
+  try {
+    const own = new URL(ownServerUrl);
+    const target = new URL(targetServerUrl);
+    if (own.protocol === "wss:" && target.protocol === "ws:") return false;
+    return target.protocol === "wss:" || (target.protocol === "ws:" && LOOPBACK.test(target.host));
+  } catch {
+    return false;
+  }
+}
