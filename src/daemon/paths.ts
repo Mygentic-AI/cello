@@ -52,6 +52,22 @@ export function logPath(home = celloHome()): string {
   return join(home, "daemon.log");
 }
 
+export function updateLockPath(home = celloHome()): string {
+  return join(home, "update.lock");
+}
+
+export function updateStatePath(home = celloHome()): string {
+  return join(home, "update-state.json");
+}
+
+export function updatePendingPath(home = celloHome()): string {
+  return join(home, "update-pending.json");
+}
+
+export function updateBlocklistPath(home = celloHome()): string {
+  return join(home, "update-blocklist.json");
+}
+
 // Files only the old version writes. The new version can't read them, so it must never start over them.
 const OLD_VERSION_FILES = ["sessions.db", "gateway.db", "directory-key", "daemon.singleton"];
 
