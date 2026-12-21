@@ -46,13 +46,15 @@ async function main(): Promise<void> {
   const outDir = flag(args, "--out-dir") ?? ".";
 
   const keyHex = process.env[keyEnvName]?.trim();
+  delete process.env[keyEnvName];
   if (!keyHex || !/^[0-9a-f]{64}$/i.test(keyHex)) {
     throw new Error(`Environment variable ${keyEnvName} must contain a 64-character hex Ed25519 private key seed.`);
   }
-  const seed = new Uint8Array(Buffer.from(keyHex, "hex"));
-  const publicKey = ed25519.getPublicKey(seed);
+  const buf = Buffer.from(keyHex, "hex");
+  const seed = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 
   try {
+    const publicKey = ed25519.getPublicKey(seed);
     const packages: Record<string, PackageReleaseEntry> = {
       "@cello-protocol/cli": {
         version: cliVersion,
@@ -90,7 +92,7 @@ async function main(): Promise<void> {
     writeFileSync(sigPath, `${signatureHex}\n`, "utf8");
     process.stdout.write(`Signed ${manifestPath} and ${sigPath} (pubkey: ${Buffer.from(publicKey).toString("hex")}).\n`);
   } finally {
-    seed.fill(0);
+    buf.fill(0);
   }
 }
 

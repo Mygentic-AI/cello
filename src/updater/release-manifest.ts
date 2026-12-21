@@ -154,6 +154,9 @@ export function verifyReleaseManifest(
 
   let verified = false;
   for (const key of keys) {
+    if (key.publicKey.length !== 32) {
+      throw new ReleaseManifestError("bad_public_key", `Trusted release key ${key.id} must be 32 bytes.`);
+    }
     // Enforce canonical Ed25519 verification ({ zip215: false }) matching protocol/identity.ts.
     if (ed25519.verify(sigBytes, payload, key.publicKey, { zip215: false })) {
       verified = true;
@@ -187,8 +190,14 @@ export function verifyReleaseManifest(
   if (typeof rec["issuedAt"] !== "string" || Number.isNaN(Date.parse(rec["issuedAt"]))) {
     throw new ReleaseManifestError("invalid_manifest", "Release manifest issuedAt must be a valid ISO timestamp.");
   }
-  if (options?.notBeforeIssuedAt && Date.parse(rec["issuedAt"]) < Date.parse(options.notBeforeIssuedAt)) {
-    throw new ReleaseManifestError("manifest_rollback", `Release manifest issuedAt (${rec["issuedAt"]}) is older than previously trusted manifest (${options.notBeforeIssuedAt}).`);
+  if (options?.notBeforeIssuedAt !== undefined) {
+    const floorMs = Date.parse(options.notBeforeIssuedAt);
+    if (Number.isNaN(floorMs)) {
+      throw new ReleaseManifestError("invalid_not_before", `Invalid notBeforeIssuedAt timestamp: ${JSON.stringify(options.notBeforeIssuedAt)}`);
+    }
+    if (Date.parse(rec["issuedAt"]) < floorMs) {
+      throw new ReleaseManifestError("manifest_rollback", `Release manifest issuedAt (${rec["issuedAt"]}) is older than previously trusted manifest (${options.notBeforeIssuedAt}).`);
+    }
   }
   const rawPackages = rec["packages"];
   if (typeof rawPackages !== "object" || rawPackages === null || Array.isArray(rawPackages)) {

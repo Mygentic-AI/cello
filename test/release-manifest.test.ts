@@ -97,6 +97,15 @@ void describe("release-manifest", () => {
       }),
       (err: unknown) => err instanceof ReleaseManifestError && err.code === "manifest_rollback",
     );
+
+    assert.throws(
+      () => verifyReleaseManifest(raw, sig, {
+        expectedChannel: "beta",
+        keys: [{ id: "test", publicKey }],
+        notBeforeIssuedAt: "not-a-date",
+      }),
+      (err: unknown) => err instanceof ReleaseManifestError && err.code === "invalid_not_before",
+    );
   });
 
   void it("evaluates version policy across current, update_available, recommended, and blocked", () => {
