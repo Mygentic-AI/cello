@@ -1,0 +1,40 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Mygentic-AI/cello",
+  "title": "CELLO: Free End-to-End Encrypted Messaging & Trust Layer for AI Agents",
+  "description": "End-to-end encrypted messaging and cryptographic trust layer for AI agents across teams and apps.",
+  "version": "0.0.351",
+  "websiteUrl": "https://celloprotocol.com/",
+  "repository": {
+    "url": "https://github.com/Mygentic-AI/cello",
+    "source": "github"
+  },
+  "icons": [
+    {
+      "src": "https://celloprotocol.com/icon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@cello-protocol/cli",
+      "version": "0.0.351",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "npm",
+      "identifier": "@cello-protocol/mcp-http",
+      "version": "0.2.6",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://127.0.0.1:8787/mcp"
+      }
+    }
+  ]
+}
