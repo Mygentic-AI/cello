@@ -466,7 +466,7 @@ class CelloAdapter(BasePlatformAdapter):
             return bound
         return self._get_landing_session_id()
 
-    def _find_landing_entry(self, store: Any, landing_sid: str) -> Any:
+    def _find_landing_entry(self, store: Any, landing_sid: str, tip: Optional[str] = None) -> Any:
         """The session's own chat. A CELLO route can point at it too, after an older bridge moved it, and waking that
         one would put the notification on CELLO's surface again. A local-* chat that compressed keeps its chat_id on
         origin while its session_id moves on."""
@@ -476,21 +476,23 @@ class CelloAdapter(BasePlatformAdapter):
                       or (landing_sid.startswith("local-") and getattr(e.origin, "chat_id", None) == landing_sid)), None)
         if entry is not None:
             return entry
-        tip = _compression_tip_in(self._home, landing_sid)
+        if tip is None:
+            tip = _compression_tip_in(self._home, landing_sid)
         if tip and tip != landing_sid:
             return next((e for e in sessions if e.session_id == tip), None)
         return None
 
     def _authority_for_home(self, runner: Any) -> Any:
-        if getattr(runner, "session_authorities", None) is not None:
-            try:
-                from gateway.session_authorities import authority_for_home
-                return authority_for_home(runner, self._home)
-            except Exception:
-                return None
-        return getattr(runner, "session_authority", None)
+        try:
+            from gateway.session_authorities import authority_for_home
+        except ImportError:
+            return getattr(runner, "session_authority", None)
+        try:
+            return authority_for_home(runner, self._home)
+        except Exception:
+            return None
 
-    def _find_detached_landing(self, runner: Any, landing_sid: str) -> Any:
+    def _find_detached_landing(self, runner: Any, landing_sid: str, tip: Optional[str] = None) -> Any:
         """A Telegram or other messaging conversation its chat moved past (/new, /resume) lives on
         authority.sessions under a detached key (agent:<ns>:detached:<id>), never in store.list_sessions()."""
         authority = self._authority_for_home(runner)
@@ -506,7 +508,8 @@ class CelloAdapter(BasePlatformAdapter):
                     candidates.append(str(owner))
             except Exception:
                 pass
-        tip = _compression_tip_in(self._home, landing_sid)
+        if tip is None:
+            tip = _compression_tip_in(self._home, landing_sid)
         if tip and tip != landing_sid:
             candidates.append(tip)
             if callable(logical_owner):
@@ -534,7 +537,7 @@ class CelloAdapter(BasePlatformAdapter):
         """Admit a turn onto a live detached session through the runner's plugin admission seam,
         since inject_message(session_key=...) in Hermes v1.1.1 only checks store.lookup_by_session_key()."""
         allowed = getattr(self._ctx, "_gateway_injection_allowed", None)
-        if callable(allowed) and not allowed():
+        if not callable(allowed) or not allowed():
             logger.warning("[cello] Hermes did not allow plugin message injection for detached landing session %s (%s), so this goes to %s's own CELLO chat",
                            landing_sid, live.route, self._agent_name)
             return False
@@ -545,19 +548,29 @@ class CelloAdapter(BasePlatformAdapter):
         adapter_for = getattr(runner, "_adapter_for_source", None)
         if not (callable(admit) and callable(adapter_for)):
             return False
+        plugin_id = getattr(self._ctx, "plugin_id", "cello")
+        auth_prepared = getattr(runner, "_authorize_source_prepared", None)
+        auth_sync = getattr(runner, "_plugin_injection_authorized", None)
+        platform_val = getattr(getattr(live.source, "platform", None), "value", getattr(live.source, "platform", None))
+        if platform_val != "local" and callable(auth_prepared) and callable(auth_sync):
+            if not await auth_prepared(
+                live.source,
+                lambda: auth_sync(live.source, plugin_id=plugin_id, target=f"session={live.route}"),
+            ):
+                logger.warning("[cello] Detached landing session %s (%s) is not authorized for plugin injection, so this goes to %s's own CELLO chat",
+                               landing_sid, live.route, self._agent_name)
+                return False
         adapter = adapter_for(live.source)
         if adapter is None:
             logger.warning("[cello] No delivery adapter for detached landing session %s (%s), so this goes to %s's own CELLO chat",
                            landing_sid, live.route, self._agent_name)
             return False
-        session_id = _compression_tip_in(self._home, target_sid) or target_sid
         scope_fn = getattr(runner, "_plugin_injection_scope", None)
         scope = scope_fn(live.source, self._home) if callable(scope_fn) else contextlib.nullcontext()
-        plugin_id = getattr(self._ctx, "plugin_id", "cello")
         async with scope:
             ok = bool(await admit(
                 adapter, live.source, session_key=live.route,
-                session_id=session_id, content=text, plugin_id=plugin_id,
+                session_id=target_sid, content=text, plugin_id=plugin_id,
             ))
         if ok:
             logger.info("[cello] Woke detached landing session %s on %s", landing_sid, live.route)
@@ -579,9 +592,10 @@ class CelloAdapter(BasePlatformAdapter):
         if store is None:
             return False
         try:
-            entry = self._find_landing_entry(store, landing_sid)
+            tip = _compression_tip_in(self._home, landing_sid)
+            entry = self._find_landing_entry(store, landing_sid, tip=tip)
             if entry is None:
-                detached = self._find_detached_landing(runner, landing_sid)
+                detached = self._find_detached_landing(runner, landing_sid, tip=tip)
                 if detached is not None:
                     _authority, live, target_sid = detached
                     return await self._wake_detached_landing(runner, live, target_sid, landing_sid, text)

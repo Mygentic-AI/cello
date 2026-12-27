@@ -134,7 +134,7 @@ test("detached Telegram sessions and compressed sessions resolve via Hermes stor
     fallback: string[];
   };
   assert.equal(result.resolved_tip, "20261227_140000_comp01");
-  assert.deepEqual(result.fallback, [], "neither detached nor compressed replies fall back to Lord_Hermes's own CELLO chat");
+  assert.deepEqual(result.fallback, ["[CELLO] denied detached reply"], "authorized detached/compressed replies route without fallback, while disallowed injection fails closed");
   assert.equal(result.admitted.length, 2);
   assert.deepEqual(result.admitted[0], {
     session_key: "agent:main:detached:20261208_110843_2557379c",

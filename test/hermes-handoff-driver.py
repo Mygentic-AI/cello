@@ -308,6 +308,13 @@ async def detached_and_compressed() -> None:
         adapter.handle_message = own_chat
         await adapter._start_turn("Lord_Hermes", "f" * 64, "[CELLO] detached reply", {"session_id": s_detached}, "message")
         await adapter._start_turn("Lord_Hermes", "f" * 64, "[CELLO] compressed reply", {"session_id": s_compressed}, "message")
+        # When gateway injection is disallowed, detached wake must fail closed and fall back.
+        orig_allowed = adapter._ctx._gateway_injection_allowed
+        adapter._ctx._gateway_injection_allowed = lambda: False
+        try:
+            await adapter._start_turn("Lord_Hermes", "f" * 64, "[CELLO] denied detached reply", {"session_id": s_detached}, "message")
+        finally:
+            adapter._ctx._gateway_injection_allowed = orig_allowed
         if runner._background_tasks:
             await asyncio.gather(*list(runner._background_tasks))
     finally:
