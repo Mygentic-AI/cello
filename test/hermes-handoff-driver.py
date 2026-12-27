@@ -188,10 +188,144 @@ async def multiplex() -> None:
         }), flush=True)
 
 
+async def detached_and_compressed() -> None:
+    """Hermes v1.1.1 storage interface compression tip + detached Telegram session routing."""
+    home = Path(sys.argv[2])
+    root_sid = "20261208_110843_2557379c"
+    tip_sid = "20261227_140000_comp01"
+    comp_root = "20261208_100000_aaaaaa"
+    comp_tip = "20261227_141000_comp02"
+    s_detached = "4" * 32
+    s_compressed = "5" * 32
+
+    from types import SimpleNamespace
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+    from gateway.platform_registry import platform_registry
+    from gateway.run import GatewayRunner
+    from gateway.session import AsyncSessionStore, SessionSource, SessionStore
+    from gateway.session_authorities import SessionAuthorities
+    from gateway.session_local import LocalSessionAdapter
+    from hermes_cli.plugins import get_plugin_manager
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+
+    store_handle = open_persistence(profile_scope(home=home))
+    try:
+        store_handle.sessions.create(NewSession(root_sid, "telegram"))
+        store_handle.lineage.publish_compression_child(
+            root_sid, CompressionChild(tip_sid, "telegram"),
+            [NewMessage(role="user", content="summary", timestamp=1735300000.0)],
+            require_compression_lease=False,
+        )
+        store_handle.sessions.create(NewSession(comp_root, "telegram"))
+        store_handle.lineage.publish_compression_child(
+            comp_root, CompressionChild(comp_tip, "telegram"),
+            [NewMessage(role="user", content="summary 2", timestamp=1735300001.0)],
+            require_compression_lease=False,
+        )
+    finally:
+        store_handle.close()
+
+    get_plugin_manager().discover_and_load()
+    module = next(m for m in sys.modules.values() if getattr(m, "CelloAdapter", None) is not None and hasattr(m, "_compression_tip_in"))
+    resolved_tip = module._compression_tip_in(home, root_sid)
+    assert resolved_tip == tip_sid, f"expected {tip_sid}, got {resolved_tip}"
+
+    config = GatewayConfig(multiplex_profiles=False)
+    store = SessionStore(sessions_dir=home / "sessions", config=config)
+    runner = object.__new__(GatewayRunner)
+    runner.config = config
+    runner.session_store = store
+    runner._async_session_store = AsyncSessionStore(store)
+    runner._primary_profile_name = "default"
+    runner._running = True
+    runner._draining = False
+    runner._gateway_loop = asyncio.get_running_loop()
+    runner._background_tasks = set()
+
+    admitted_calls = []
+
+    async def fake_admit(adapter, source, *, session_key, session_id, content, plugin_id):
+        admitted_calls.append({
+            "session_key": session_key,
+            "session_id": session_id,
+            "content": content,
+            "plugin_id": plugin_id,
+            "adapter": type(adapter).__name__,
+        })
+        return True
+
+    runner._admit_plugin_injection = fake_admit
+    runner._plugin_injection_accepting = lambda: True
+
+    # Telegram chat moved past root_sid via /new, so store.list_sessions() holds a newer session,
+    # while root_sid lives on authority.sessions under its detached key.
+    tg_src = SessionSource(platform=Platform.TELEGRAM, chat_id="4242", chat_type="dm", user_id="4242")
+    tg_entry = store.get_or_create_session(tg_src)
+    tg_entry.session_id = "20261227_150000_new001"
+
+    # A second Telegram chat stayed on its route and compressed to comp_tip.
+    tg_comp_src = SessionSource(platform=Platform.TELEGRAM, chat_id="9999", chat_type="dm", user_id="9999")
+    tg_comp_entry = store.get_or_create_session(tg_comp_src)
+    tg_comp_entry.session_id = comp_tip
+
+    detached_route = f"agent:main:detached:{root_sid}"
+    detached_src = SessionSource(platform=Platform.TELEGRAM, chat_id="4242", chat_type="dm", user_id="4242", detached_route=detached_route)
+    auth = SimpleNamespace(
+        runner=runner,
+        profile_id=str(home),
+        sessions={root_sid: SimpleNamespace(source=detached_src, route=detached_route)},
+        logical_owner=lambda sid: root_sid if sid in (root_sid, tip_sid) else sid,
+    )
+    authorities = SessionAuthorities(home, multiplexed=False)
+    authorities.add(home, auth)
+    setattr(runner, "session_authorities", authorities)
+
+    local_adapter = LocalSessionAdapter(auth)
+    tg_adapter = SimpleNamespace(platform=Platform.TELEGRAM)
+    runner.adapters = {Platform.LOCAL: local_adapter, Platform.TELEGRAM: tg_adapter}
+    runner._delivery_adapter_for = lambda src: local_adapter if getattr(src, "detached_route", None) else tg_adapter
+    runner._is_user_authorized_for_source = lambda src, **_kw: True
+    async def auth_prepared(src, fn):
+        return fn()
+    runner._authorize_source_prepared = auth_prepared
+    runner._restored_source = lambda entry: entry.origin
+
+    runner._install_plugin_message_injector()
+    try:
+        adapter = platform_registry.create_adapter("cello", PlatformConfig(enabled=True, extra={"agent_name": "Lord_Hermes"}))
+        assert adapter is not None
+        adapter._loop = asyncio.get_running_loop()
+        adapter.gateway_runner = runner
+        adapter._bindings = {s_detached: root_sid, s_compressed: comp_root}
+        fallback = []
+
+        async def own_chat(event):
+            fallback.append(event.text)
+
+        adapter.handle_message = own_chat
+        await adapter._start_turn("Lord_Hermes", "f" * 64, "[CELLO] detached reply", {"session_id": s_detached}, "message")
+        await adapter._start_turn("Lord_Hermes", "f" * 64, "[CELLO] compressed reply", {"session_id": s_compressed}, "message")
+        if runner._background_tasks:
+            await asyncio.gather(*list(runner._background_tasks))
+    finally:
+        runner._clear_plugin_message_injector()
+
+    print(json.dumps({
+        "resolved_tip": resolved_tip,
+        "admitted": admitted_calls,
+        "fallback": fallback,
+    }), flush=True)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "client":
         client()
     elif sys.argv[1] == "multiplex":
         asyncio.run(multiplex())
+    elif sys.argv[1] == "detached_and_compressed":
+        asyncio.run(detached_and_compressed())
     else:
         asyncio.run(gateway())

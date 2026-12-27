@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import hashlib
 import hmac
 import json
@@ -480,6 +481,91 @@ class CelloAdapter(BasePlatformAdapter):
             return next((e for e in sessions if e.session_id == tip), None)
         return None
 
+    def _authority_for_home(self, runner: Any) -> Any:
+        if getattr(runner, "session_authorities", None) is not None:
+            try:
+                from gateway.session_authorities import authority_for_home
+                return authority_for_home(runner, self._home)
+            except Exception:
+                return None
+        return getattr(runner, "session_authority", None)
+
+    def _find_detached_landing(self, runner: Any, landing_sid: str) -> Any:
+        """A Telegram or other messaging conversation its chat moved past (/new, /resume) lives on
+        authority.sessions under a detached key (agent:<ns>:detached:<id>), never in store.list_sessions()."""
+        authority = self._authority_for_home(runner)
+        sessions = getattr(authority, "sessions", None)
+        if not isinstance(sessions, dict):
+            return None
+        candidates: List[str] = [landing_sid]
+        logical_owner = getattr(authority, "logical_owner", None)
+        if callable(logical_owner):
+            try:
+                owner = logical_owner(landing_sid)
+                if owner:
+                    candidates.append(str(owner))
+            except Exception:
+                pass
+        tip = _compression_tip_in(self._home, landing_sid)
+        if tip and tip != landing_sid:
+            candidates.append(tip)
+            if callable(logical_owner):
+                try:
+                    owner = logical_owner(tip)
+                    if owner:
+                        candidates.append(str(owner))
+                except Exception:
+                    pass
+        for cid in dict.fromkeys(candidates):
+            live = sessions.get(cid)
+            if live is None:
+                continue
+            source = getattr(live, "source", None)
+            if getattr(source, "platform", None) in (None, self.platform):
+                continue
+            route = getattr(live, "route", None)
+            if not isinstance(route, str) or not route:
+                continue
+            if getattr(source, "detached_route", None) or ":detached:" in route:
+                return authority, live, tip or cid
+        return None
+
+    async def _wake_detached_landing(self, runner: Any, live: Any, target_sid: str, landing_sid: str, text: str) -> bool:
+        """Admit a turn onto a live detached session through the runner's plugin admission seam,
+        since inject_message(session_key=...) in Hermes v1.1.1 only checks store.lookup_by_session_key()."""
+        allowed = getattr(self._ctx, "_gateway_injection_allowed", None)
+        if callable(allowed) and not allowed():
+            logger.warning("[cello] Hermes did not allow plugin message injection for detached landing session %s (%s), so this goes to %s's own CELLO chat",
+                           landing_sid, live.route, self._agent_name)
+            return False
+        accepting = getattr(runner, "_plugin_injection_accepting", None)
+        if callable(accepting) and not accepting():
+            return False
+        admit = getattr(runner, "_admit_plugin_injection", None)
+        adapter_for = getattr(runner, "_adapter_for_source", None)
+        if not (callable(admit) and callable(adapter_for)):
+            return False
+        adapter = adapter_for(live.source)
+        if adapter is None:
+            logger.warning("[cello] No delivery adapter for detached landing session %s (%s), so this goes to %s's own CELLO chat",
+                           landing_sid, live.route, self._agent_name)
+            return False
+        session_id = _compression_tip_in(self._home, target_sid) or target_sid
+        scope_fn = getattr(runner, "_plugin_injection_scope", None)
+        scope = scope_fn(live.source, self._home) if callable(scope_fn) else contextlib.nullcontext()
+        plugin_id = getattr(self._ctx, "plugin_id", "cello")
+        async with scope:
+            ok = bool(await admit(
+                adapter, live.source, session_key=live.route,
+                session_id=session_id, content=text, plugin_id=plugin_id,
+            ))
+        if ok:
+            logger.info("[cello] Woke detached landing session %s on %s", landing_sid, live.route)
+        else:
+            logger.warning("[cello] Hermes did not accept detached landing session %s (%s), so this goes to %s's own CELLO chat",
+                           landing_sid, live.route, self._agent_name)
+        return ok
+
     async def _wake_landing(self, landing_sid: str, text: str) -> bool:
         """Delivers a notification into the landing session on that session's own route, through Hermes's published
         plugin injection API: it joins the chat's queue, runs after any turn in progress, enforces this plugin's
@@ -495,6 +581,10 @@ class CelloAdapter(BasePlatformAdapter):
         try:
             entry = self._find_landing_entry(store, landing_sid)
             if entry is None:
+                detached = self._find_detached_landing(runner, landing_sid)
+                if detached is not None:
+                    _authority, live, target_sid = detached
+                    return await self._wake_detached_landing(runner, live, target_sid, landing_sid, text)
                 if await self._hand_to_client(landing_sid, text):
                     return True
                 logger.warning("[cello] Landing session %s isn't open in this gateway or in any Desktop backend here, so this goes to %s's own CELLO chat", landing_sid, self._agent_name)
@@ -1457,6 +1547,18 @@ def _compression_tip_in(home: Path, session_key: str) -> Optional[str]:
     db_path = Path(home) / "state.db"
     if not db_path.exists():
         return None
+    try:
+        from persistence_assembly import open_persistence_reader
+    except ImportError:
+        open_persistence_reader = None
+    if open_persistence_reader is not None:
+        try:
+            with open_persistence_reader(Path(home), record_init_error=False) as reader:
+                tip = reader.lineage.tip(session_key)
+                return str(tip) if tip else None
+        except Exception as exc:
+            logger.warning("[cello] Could not follow chat %s past a compression: %r", session_key, exc)
+            return None
     try:
         from hermes_state import SessionDB
         db = SessionDB(db_path, read_only=True)
