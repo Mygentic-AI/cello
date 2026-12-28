@@ -2,10 +2,31 @@
 // 7 November, so no skill written after that reached anyone who had installed it. Each release has to carry a new plugin version,
 // and the package's version is the one that already changes every release.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const versionOf = (path: string): string => (JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8")) as { version: string }).version;
+
+export function findExpressionsInRunSteps(yml: string): string[] {
+  const hits: string[] = [];
+  let runKeyIndent: number | null = null;
+  for (const [idx, line] of yml.split("\n").entries()) {
+    if (runKeyIndent !== null) {
+      if (line.trim() === "") continue;
+      const indent = line.match(/^(\s*)/)?.[1]?.length ?? 0;
+      if (indent > runKeyIndent) {
+        if (line.includes("${{")) hits.push(`L${idx + 1}: ${line.trim()}`);
+        continue;
+      }
+      runKeyIndent = null;
+    }
+    const m = line.match(/^(\s*(?:-\s+)?)["']?run["']?:(?:\s*(.*))?$/);
+    if (!m) continue;
+    runKeyIndent = m[1]?.length ?? 0;
+    if ((m[2] ?? "").includes("${{")) hits.push(`L${idx + 1}: ${line.trim()}`);
+  }
+  return hits;
+}
 
 test("the plugin's version is the package's, so every release reaches an installed plugin", () => {
   assert.equal(versionOf("../plugin.json"), versionOf("../package.json"));
@@ -34,22 +55,35 @@ test("server.json matches package.json version for MCP registry publishing", () 
   assert.equal(server.packages?.[0]?.version, pkgVersion);
 });
 
-test("release workflows publish a GitHub pre-release on beta tags and promote it to latest without shell-interpolating expressions", () => {
+test("findExpressionsInRunSteps catches inline, multiline, key-shaped, and commented expressions in run steps while ignoring env", () => {
+  assert.deepEqual(
+    findExpressionsInRunSteps("steps:\n  - env:\n      FOO: \"${{ inputs.x }}\"\n    run: |\n      echo \"$FOO\"\n"),
+    [],
+  );
+  assert.deepEqual(findExpressionsInRunSteps("steps:\n  - run: echo ${{ inputs.x }}\n"), ["L2: - run: echo ${{ inputs.x }}"]);
+  assert.deepEqual(findExpressionsInRunSteps("steps:\n  - name: s\n    run: ${{ inputs.x }}\n"), ["L3: run: ${{ inputs.x }}"]);
+  assert.deepEqual(
+    findExpressionsInRunSteps("steps:\n  - name: s\n    run: |\n      header: ${{ inputs.x }}\n      # ${{ inputs.y }}\n"),
+    ["L4: header: ${{ inputs.x }}", "L5: # ${{ inputs.y }}"],
+  );
+});
+
+test("release workflows isolate contents:write to dedicated GitHub release jobs and never shell-interpolate expressions", () => {
   const publishYml = readFileSync(new URL("../.github/workflows/publish.yml", import.meta.url), "utf8");
   const promoteYml = readFileSync(new URL("../.github/workflows/npm-promote-latest.yml", import.meta.url), "utf8");
 
   assert.match(publishYml, /^permissions:\n  contents: read$/m);
-  assert.match(publishYml, /permissions:\n      contents: write/);
-  assert.match(publishYml, /gh release create "\$TAG" -R "\$GITHUB_REPOSITORY" --verify-tag --title "\$TAG" --generate-notes --prerelease/);
+  assert.match(publishYml, /release:\n    name: Create GitHub pre-release \(beta\)[\s\S]*?permissions:\n      contents: write/);
+  assert.match(publishYml, /gh release create -R "\$GITHUB_REPOSITORY" --verify-tag --title "\$TAG" --generate-notes --prerelease -- "\$TAG"/);
 
   assert.match(promoteYml, /^permissions:\n  contents: read$/m);
-  assert.match(promoteYml, /permissions:\n      contents: write/);
-  assert.match(promoteYml, /gh release edit "\$tag" -R "\$GITHUB_REPOSITORY" --prerelease=false --latest/);
-  assert.match(promoteYml, /gh release create "\$tag" -R "\$GITHUB_REPOSITORY" --verify-tag --title "\$tag" --generate-notes --latest/);
+  assert.match(promoteYml, /github-release:\n    name: Mark GitHub release as latest[\s\S]*?permissions:\n      contents: write/);
+  assert.match(promoteYml, /gh release edit -R "\$GITHUB_REPOSITORY" --verify-tag --draft=false --prerelease=false --latest -- "\$tag"/);
+  assert.match(promoteYml, /gh release create -R "\$GITHUB_REPOSITORY" --verify-tag --title "\$tag" --generate-notes --latest -- "\$tag"/);
 
-  // Guard against GitHub Actions expression injection inside run: blocks.
-  for (const [name, yml] of [["publish.yml", publishYml], ["npm-promote-latest.yml", promoteYml]] as const) {
-    const runLines = yml.split("\n").filter((l) => /^\s{8,}(?!#).*\$\{\{/.test(l) && !/^\s+\w+:\s*\$\{\{/.test(l));
-    assert.deepEqual(runLines, [], `${name} must pass GitHub expressions via env:, not inline in run: lines`);
+  const workflowsDir = new URL("../.github/workflows/", import.meta.url);
+  for (const file of readdirSync(workflowsDir).filter((f) => f.endsWith(".yml") || f.endsWith(".yaml"))) {
+    const content = readFileSync(new URL(file, workflowsDir), "utf8");
+    assert.deepEqual(findExpressionsInRunSteps(content), [], `${file} must pass GitHub expressions via env:, not inline in run: steps`);
   }
 });

@@ -1,10 +1,11 @@
-# Moves @cello-protocol/cli, and the Mac app of the same version, from `beta` to `latest`.
+# Moves @cello-protocol/cli, and the Mac app of the same version, from `beta` to `latest`,
+# and marks the matching GitHub Release as `latest`.
 #
 # CI publishes to `beta`, and the install route (`npm i -g @cello-protocol/cli@latest`) reads `latest`, so a release isn't delivered
 # until this runs. Doing it by hand from a laptop needs a local token that expires silently.
 #
-# `confirm_version` must equal the beta version now, so a run can't promote a build nobody looked at. Before the first run, install
-# beta into an empty prefix and run `cello setup --help`.
+# `confirm_version` must equal the beta version now (or already equal `latest` on an idempotent re-run), so a run can't promote a
+# build nobody looked at. Before the first run, install beta into an empty prefix and run `cello setup --help`.
 #
 # After v2's first promotion, `latest` stops being v1's 0.0.306. `@cello-protocol/connect` (v1's MCP shim, which the old plugin runs
 # as `npx @cello-protocol/connect@latest`) is not touched here: deprecating it needs an npm login, which is Andre's.
@@ -21,12 +22,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: npm-promote-latest
+  cancel-in-progress: false
+
 jobs:
   promote:
     name: beta -> latest
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/setup-node@v4
         with:
@@ -34,23 +37,28 @@ jobs:
           registry-url: https://registry.npmjs.org
 
       - name: The build being promoted is the one that was asked for
+        id: check
         env:
           CONFIRM: ${{ inputs.confirm_version }}
         run: |
-          case "$CONFIRM" in
-            ''|*[!0-9A-Za-z.-]*|-*)
-              echo "FAIL: invalid confirm_version '$CONFIRM'"
-              exit 1
-              ;;
-          esac
-          actual=$(npm view @cello-protocol/cli@beta version)
-          echo "cli beta = $actual, expected = $CONFIRM"
-          if [ "$actual" != "$CONFIRM" ]; then
-            echo "FAIL: cli's beta is $actual, not $CONFIRM. Something published since you read the version."
+          if ! printf '%s\n' "$CONFIRM" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+            echo "FAIL: invalid confirm_version '$CONFIRM'"
+            exit 1
+          fi
+          actual_beta=$(npm view @cello-protocol/cli@beta version)
+          actual_latest=$(npm view @cello-protocol/cli@latest version 2>/dev/null || echo "")
+          mac_latest=$(npm view @cello-protocol/mac-app@latest version 2>/dev/null || echo "")
+          echo "cli beta=$actual_beta, cli latest=$actual_latest, mac-app latest=$mac_latest, expected=$CONFIRM"
+          if [ "$actual_latest" = "$CONFIRM" ] && [ "$mac_latest" = "$CONFIRM" ]; then
+            echo "Both packages already carry latest=$CONFIRM; skipping npm dist-tag write."
+            echo "already_promoted=true" >> "$GITHUB_OUTPUT"
+          elif [ "$actual_beta" != "$CONFIRM" ]; then
+            echo "FAIL: cli's beta is $actual_beta, not $CONFIRM. Something published since you read the version."
             exit 1
           fi
 
       - name: Promote
+        if: steps.check.outputs.already_promoted != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           CONFIRM: ${{ inputs.confirm_version }}
@@ -73,14 +81,28 @@ jobs:
           echo "FAIL: cli latest never became $CONFIRM"
           exit 1
 
+  github-release:
+    name: Mark GitHub release as latest
+    needs: promote
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - name: Mark GitHub release as latest
         env:
           GH_TOKEN: ${{ github.token }}
           CONFIRM: ${{ inputs.confirm_version }}
         run: |
+          if ! printf '%s\n' "$CONFIRM" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+            echo "FAIL: invalid confirm_version '$CONFIRM'"
+            exit 1
+          fi
           tag="v$CONFIRM"
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --prerelease=false --latest
+          if gh release view -R "$GITHUB_REPOSITORY" -- "$tag" >/dev/null 2>"$RUNNER_TEMP/gh.err"; then
+            gh release edit -R "$GITHUB_REPOSITORY" --verify-tag --draft=false --prerelease=false --latest -- "$tag"
+          elif grep -Fq 'release not found' "$RUNNER_TEMP/gh.err"; then
+            gh release create -R "$GITHUB_REPOSITORY" --verify-tag --title "$tag" --generate-notes --latest -- "$tag"
           else
-            gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --title "$tag" --generate-notes --latest
+            cat "$RUNNER_TEMP/gh.err" >&2
+            exit 1
           fi

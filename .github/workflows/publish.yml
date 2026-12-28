@@ -19,12 +19,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     name: Checks, before anything is published
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: The packages may be published, and the tag matches both versions
         run: |
@@ -68,6 +74,8 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # The Swift the app is built and tested with. A newer image default could build differently, so it's named.
       - name: Xcode 16.4
@@ -140,10 +148,10 @@ jobs:
     name: Publish the cli to npm (beta)
     needs: mac-app
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -155,6 +163,15 @@ jobs:
           version: 10.33.2
           run_install: false
 
+      - name: Is this version already on npm?
+        id: published
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if npm view "@cello-protocol/cli@$version" version >/dev/null 2>&1; then
+            echo "@cello-protocol/cli@$version is already on npm, so it isn't published again."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
 
@@ -163,6 +180,7 @@ jobs:
         run: |
           built=$(find dist -name '*.js' | wc -l | tr -d ' ')
           packed=$(pnpm pack --pack-destination "$RUNNER_TEMP" | tail -1)
+          echo "TARBALL=$packed" >> "$GITHUB_ENV"
           shipped=$(tar tzf "$packed" | grep -c '^package/dist/.*\.js$' || true)
           echo "$shipped of $built built files are in the tarball"
           if [ "$built" -eq 0 ] || [ "$shipped" -lt "$built" ]; then
@@ -182,8 +200,8 @@ jobs:
           fi
 
       - name: Publish
-        if: github.event_name == 'push'
-        run: pnpm publish --access public --no-git-checks --tag beta
+        if: github.event_name == 'push' && steps.published.outputs.skip != 'true'
+        run: pnpm publish "$TARBALL" --access public --no-git-checks --tag beta
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -207,15 +225,33 @@ jobs:
           echo "FAIL: $name@$version is missing after 10 minutes. The version isn't burned, so re-run this job."
           exit 1
 
-      # Creates a beta pre-release on GitHub matching npm's beta dist-tag; npm-promote-latest flips it to latest.
+  # Isolated job so contents: write is never granted during checkout, pnpm install, or native builds.
+  release:
+    name: Create GitHub pre-release (beta)
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - name: GitHub pre-release (beta)
-        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "OK: GitHub release $TAG already exists"
+          if ! printf '%s\n' "$TAG" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+            echo "FAIL: invalid tag '$TAG'"
+            exit 1
+          fi
+          if is_draft=$(gh release view -R "$GITHUB_REPOSITORY" --json isDraft -q '.isDraft' -- "$TAG" 2>"$RUNNER_TEMP/gh.err"); then
+            if [ "$is_draft" = "true" ]; then
+              gh release edit -R "$GITHUB_REPOSITORY" --verify-tag --draft=false --prerelease -- "$TAG"
+            else
+              echo "OK: GitHub release $TAG already exists"
+            fi
+          elif grep -Fq 'release not found' "$RUNNER_TEMP/gh.err"; then
+            gh release create -R "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes --prerelease -- "$TAG"
           else
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes --prerelease
+            cat "$RUNNER_TEMP/gh.err" >&2
+            exit 1
           fi
