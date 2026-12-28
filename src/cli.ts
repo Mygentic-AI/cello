@@ -88,7 +88,7 @@ function commandHelp(op: Operation): string {
   }
   if (op.scoped) details.push(`  ${"--agent".padEnd(20)} The agent's name or id. Can be left out once chosen with use-agent.`);
   if (op.acts) details.push(`  ${"--force".padEnd(20)} Take the agent over from another caller acting as it.`);
-  return `Usage: ${usageLine(op)}\n\n${op.description}\n${details.length > 0 ? `\n${details.join("\n")}\n` : ""}`;
+  return `Usage: ${usageLine(op)}\n\n${op.cliDescription ?? op.description}\n${details.length > 0 ? `\n${details.join("\n")}\n` : ""}`;
 }
 
 // A command's help, or with a kind named, that kind's. A kind that doesn't exist is a usage mistake that lists the real ones.

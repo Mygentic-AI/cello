@@ -185,7 +185,16 @@ if (unknownTool) throw new Error(`CELLO_TOOLS names ${unknownTool}, and there's 
 
 for (const op of TOOL_OPERATIONS) {
   if (allowedTools && !allowedTools.includes(op.tool)) continue;
-  server.registerTool(op.tool, { description: op.description, inputSchema: inputSchema(op) }, (args: Record<string, unknown>) => asResult(() => run(op, args)));
+  server.registerTool(
+    op.tool,
+    {
+      ...(op.title ? { title: op.title } : {}),
+      description: op.description,
+      inputSchema: inputSchema(op),
+      ...(op.annotations ? { annotations: op.annotations } : {}),
+    },
+    (args: Record<string, unknown>) => asResult(() => run(op, args)),
+  );
 }
 
 await server.connect(new StdioServerTransport());
