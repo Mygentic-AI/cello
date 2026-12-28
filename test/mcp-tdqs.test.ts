@@ -96,8 +96,11 @@ void test("every cello_* tool cross-reference in descriptions resolves to a real
     "cello_channel_requests",
     "cello_notifier_add",
   ];
+  for (const requiredTool of mustRouteToSiblings) {
+    assert.equal(validTools.has(requiredTool), true, `mustRouteToSiblings contains unknown tool "${requiredTool}"`);
+  }
   for (const op of TOOL_OPERATIONS) {
-    const refs = [...op.description.matchAll(/\bcello_[a-z0-9_]+\b/g)].map((m) => m[0]);
+    const refs = [...op.description.matchAll(/\bcello_[A-Za-z0-9_]+\b/g)].map((m) => m[0]);
     for (const ref of refs) {
       assert.equal(validTools.has(ref), true, `${op.tool} references unknown MCP tool "${ref}"`);
     }
@@ -107,7 +110,7 @@ void test("every cello_* tool cross-reference in descriptions resolves to a real
     }
     for (const param of op.params) {
       if (param.programOnly) continue;
-      for (const m of param.description.matchAll(/\bcello_[a-z0-9_]+\b/g)) {
+      for (const m of param.description.matchAll(/\bcello_[A-Za-z0-9_]+\b/g)) {
         assert.equal(validTools.has(m[0]), true, `${op.tool}.${param.name} references unknown MCP tool "${m[0]}"`);
       }
     }
