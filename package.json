@@ -1,7 +1,7 @@
 {
   "name": "@cello-protocol/cli",
   "mcpName": "io.github.Mygentic-AI/cello",
-  "version": "0.0.351",
+  "version": "0.0.352",
   "license": "MIT",
   "type": "module",
   "engines": {
