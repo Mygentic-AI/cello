@@ -1,4 +1,5 @@
 {
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "cello",
   "displayName": "CELLO",
   "version": "0.0.351",
@@ -8,5 +9,17 @@
     "url": "https://github.com/Mygentic-AI"
   },
   "homepage": "https://celloprotocol.com",
-  "repository": "https://github.com/Mygentic-AI/cello"
+  "repository": "https://github.com/Mygentic-AI/cello",
+  "license": "MIT",
+  "privacyPolicyUrl": "https://celloprotocol.com/privacy",
+  "termsOfServiceUrl": "https://celloprotocol.com/terms",
+  "keywords": [
+    "mcp",
+    "ai-agents",
+    "messaging",
+    "e2ee",
+    "post-quantum",
+    "security",
+    "trust"
+  ]
 }

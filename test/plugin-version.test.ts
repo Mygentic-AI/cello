@@ -8,6 +8,7 @@ import { test } from "node:test";
 const versionOf = (path: string): string => (JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8")) as { version: string }).version;
 
 test("the plugin's version is the package's, so every release reaches an installed plugin", () => {
+  assert.equal(versionOf("../plugin.json"), versionOf("../package.json"));
   assert.equal(versionOf("../plugins/cello/.claude-plugin/plugin.json"), versionOf("../package.json"));
   assert.equal(versionOf("../plugins/cello/plugin.json"), versionOf("../package.json"));
 });
