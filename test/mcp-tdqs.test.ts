@@ -34,11 +34,17 @@ void test("every MCP tool declares a meaningful title, non-contradictory annotat
     assert.equal(typeof ann.idempotentHint, "boolean", `${op.tool} idempotentHint`);
     assert.equal(typeof ann.openWorldHint, "boolean", `${op.tool} openWorldHint`);
     assert.equal(ann.readOnlyHint && ann.destructiveHint, false, `${op.tool} cannot be both readOnlyHint and destructiveHint`);
+    assert.equal(ann.readOnlyHint && op.acts, false, `${op.tool} cannot be readOnlyHint while acts: true claims attendance / exposes force`);
+    assert.equal(op.description.includes("\u2014"), false, `${op.tool} description must not contain em-dashes`);
+    assert.equal(/\bcello\s+[a-z-]+/i.test(op.description), false, `${op.tool} description must not reference CLI command syntax`);
+    assert.equal(/\bCLI\b/.test(op.description), false, `${op.tool} description must stay mode-neutral (local & hosted) without 'CLI'`);
 
     const shape = inputSchema(op);
     for (const [paramName, schema] of Object.entries(shape)) {
       const desc = schema.description ?? ("unwrap" in schema && typeof schema.unwrap === "function" ? (schema.unwrap() as { description?: string }).description : undefined);
       assert.ok(typeof desc === "string" && desc.trim().length > 0, `${op.tool}.${paramName} must have a schema description`);
+      assert.equal(desc.includes("\u2014"), false, `${op.tool}.${paramName} description must not contain em-dashes`);
+      assert.equal(/\bCLI\b|standard input|stdin/i.test(desc), false, `${op.tool}.${paramName} description must not leak CLI/stdin syntax: ${desc}`);
     }
   }
 });

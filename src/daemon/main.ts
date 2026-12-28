@@ -544,7 +544,7 @@ async function handle(socket: Socket | undefined, method: string, params: Record
     case "signals_presented":
       return engine.presentedSignals(named(params), text(params, "session_id"));
     case "signals_lookup":
-      return engine.wallet.lookup(acting(params), text(params, "address"));
+      return engine.wallet.lookup(named(params), text(params, "address"));
     case "discover_agents":
     case "discover_channels": {
       const options = { query: optionalText(params, "query"), tags: optionalText(params, "tags"), match: optionalText(params, "match"), cursor: optionalText(params, "cursor"), limit: typeof params["limit"] === "number" ? params["limit"] : undefined };
@@ -558,15 +558,16 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       return discovery.unpublish(acting(params), optionalText(params, "channel"));
     case "listing_show": {
       // The owner's own view. An agent that isn't on this machine gets pointed to the command that shows anyone's listing.
-      const named = text(params, "agent");
+      const namedAgent = text(params, "agent");
+      let resolved: string;
       try {
-        engine.resolveAgent(named);
+        resolved = engine.resolveAgent(namedAgent);
       } catch (err: unknown) {
         if (!(err instanceof LocalError) || err.code !== "unknown_agent") throw err;
-        if (/^[0-9a-f]{64}(@.+)?$/.test(named)) throw new LocalError("not_your_agent", `listing show is for agents on this machine, and ${named} isn't one. To see another agent's listing and its signals: cello discover show ${named}`);
-        throw new LocalError("unknown_agent", `No agent on this machine is called ${named}: check the name with cello agents. To see another agent's listing and its signals, use its address: cello discover show <address>`);
+        if (/^[0-9a-f]{64}(@.+)?$/.test(namedAgent)) throw new LocalError("not_your_agent", `listing show is for agents on this machine, and ${namedAgent} isn't one. To see another agent's listing and its signals: cello discover show ${namedAgent}`);
+        throw new LocalError("unknown_agent", `No agent on this machine is called ${namedAgent}: check the name with cello agents. To see another agent's listing and its signals, use its address: cello discover show <address>`);
       }
-      return discovery.show(acting(params), optionalText(params, "channel"));
+      return discovery.show(resolved, optionalText(params, "channel"));
     }
     case "discover_show":
       return discovery.showOne(anyAgent(params), text(params, "target"));

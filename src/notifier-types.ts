@@ -20,7 +20,7 @@ export const NOTIFIER_TYPES = [
       "Run: cello notifier-add telegram --bot-token - --agent <name>, and paste the token.",
     ],
     params: [
-      { name: "bot_token", kind: "string", secret: true, description: "Bot token from @BotFather ('-' on CLI reads stdin)." },
+      { name: "bot_token", kind: "string", secret: true, description: "Telegram bot token from @BotFather." },
       { name: "chat_id", kind: "string", description: "Target chat id (omit to use the last chat that messaged the bot)." },
     ],
   },
@@ -34,7 +34,7 @@ export const NOTIFIER_TYPES = [
       "Open the CELLO widget for Mac if it isn't open, click Turn on, and choose Allow when macOS asks. That covers every agent on this Mac.",
     ],
     params: [
-      { name: "build", kind: "boolean", description: "Build Mac widget from widgets/mac checkout (needs Xcode CLI tools)." },
+      { name: "build", kind: "boolean", description: "Build Mac widget from widgets/mac checkout (needs Xcode Command Line Tools)." },
       { name: "app", kind: "string", description: "Path to a custom CELLO.app to install in ~/Applications." },
       { name: "route_only", kind: "boolean", description: "Save route only when Mac widget is already installed." },
     ],

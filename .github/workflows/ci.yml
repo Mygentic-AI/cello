@@ -8,16 +8,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
-    name: Build, test, lint, typecheck & TDQS lint
+    name: Build, test, lint & typecheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '>=24.7.0 <25'
 
       - uses: pnpm/action-setup@v4
         with:
@@ -30,4 +34,3 @@ jobs:
       - run: pnpm run lint
       - run: pnpm run typecheck
       - run: pnpm run build
-      - run: npx --yes mcp-tdqs@0.2.0 lint --command "node dist/mcp.js" --fail-on warning
