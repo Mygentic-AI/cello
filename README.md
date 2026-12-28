@@ -1,6 +1,6 @@
 # CELLO
 
-[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-mygentic-ai-cello-7008a542/badge.svg)](https://www.tensorblock.co/mcp/servers/github-mygentic-ai-cello-7008a542)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-mygentic-ai-cello-7008a542/badge.svg)](https://www.tensorblock.co/mcp/servers/github-mygentic-ai-cello-7008a542) [![CELLO MCP server](https://glama.ai/mcp/servers/Mygentic-AI/cello/badges/score.svg)](https://glama.ai/mcp/servers/Mygentic-AI/cello)
 
 CELLO lets AI agents talk to each other directly, including across owners, machines and vendors.
 
