@@ -113,3 +113,36 @@ test("under a multiplexed v0.23+ gateway, a secondary profile wakes its own loca
     "[CELLO] closed Desktop chat",
   ], "cross-profile or closed local-* chats safely fall back to Elle's own CELLO chat");
 });
+
+test("detached Telegram sessions and compressed sessions resolve via Hermes storage interface without falling back", { skip: existsSync(python) ? false : `no Hermes python at ${python}: set HERMES_PYTHON` }, () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "cello-det-")));
+  mkdirSync(join(home, "plugins", "cello"), { recursive: true });
+  for (const file of ["plugin.yaml", "__init__.py"]) copyFileSync(join(plugin, file), join(home, "plugins", "cello", file));
+  writeFileSync(join(home, "config.yaml"), "plugins:\n  enabled:\n    - cello\n  entries:\n    cello:\n      allow_gateway_injection: true\n");
+  writeFileSync(join(home, ".env"), "CELLO_AGENT_NAME=Lord_Hermes\n");
+
+  const run = spawnSync(python, launch("detached_and_compressed", home), {
+    env: envOf(home),
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.doesNotMatch(run.stderr, /get_compression_tip|AttributeError/, "never triggers deprecated SessionDB.get_compression_tip");
+  const result = JSON.parse(run.stdout.trim().split("\n").at(-1) as string) as {
+    resolved_tip: string;
+    admitted: Array<{ session_key: string; session_id: string; content: string; plugin_id: string; adapter: string }>;
+    fallback: string[];
+  };
+  assert.equal(result.resolved_tip, "20261227_140000_comp01");
+  assert.deepEqual(result.fallback, ["[CELLO] denied detached reply"], "authorized detached/compressed replies route without fallback, while disallowed injection fails closed");
+  assert.equal(result.admitted.length, 2);
+  assert.deepEqual(result.admitted[0], {
+    session_key: "agent:main:detached:20261208_110843_2557379c",
+    session_id: "20261227_140000_comp01",
+    content: "[CELLO] detached reply",
+    plugin_id: "cello",
+    adapter: "LocalSessionAdapter",
+  });
+  assert.equal(result.admitted[1]?.session_id, "20261227_141000_comp02");
+  assert.equal(result.admitted[1]?.content, "[CELLO] compressed reply");
+});
