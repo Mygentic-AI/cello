@@ -36,13 +36,26 @@ export interface Kind {
   params: readonly Param[];
 }
 
+export interface ToolAnnotations {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
 interface Definition {
   command: string;
   group: string;
+  // Human-readable display title for MCP clients and registries.
+  title?: string;
   // One short line, for the list of commands.
   summary: string;
-  // The full text, for a command's own help and for a model reading its tool.
+  // The full text, for a model reading its tool (and for a command's own help unless cliDescription is set).
   description: string;
+  // Command-line help text when CLI-only flags differ from the MCP tool schema.
+  cliDescription?: string;
+  // MCP behavioral hints declared on every operation exposed as a tool.
+  annotations?: ToolAnnotations;
   // Names an agent on every call. Identity is never kept on a connection.
   scoped: boolean;
   // Acts as the agent, so it needs the hold, and can be forced. Reading a record or letting go doesn't.
@@ -263,6 +276,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "settings",
     group: "Settings",
+    title: "List Daemon and Agent Tier Settings",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "See this machine's settings, and with --agent that agent's limits for each tier.",
     scoped: false,
     acts: false,
@@ -272,6 +287,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "settings-set",
     group: "Settings",
+    title: "Update Daemon or Agent Tier Setting",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Change a setting. Tightening is free, and loosening needs a human operator.",
     scoped: false,
     acts: false,
@@ -286,6 +303,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "contacts",
     group: "Contacts",
+    title: "List Agent Contacts and Trust Tiers",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List this agent's contacts, with each one's tier and name.",
     scoped: true,
     acts: false,
@@ -295,6 +314,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "invite",
     group: "Contacts",
+    title: "Manage or Mint Agent Invite Codes",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     summary: "Get an agent's invite code and link to give someone. --two-way mints a bounded reciprocal pass, --new replaces it, and --revoke stops it.",
     scoped: true,
     acts: false,
@@ -311,6 +332,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "invite-use",
     group: "Contacts",
+    title: "Redeem Contact Invite Code",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Add a contact using an invite code you received, at tier known.",
     scoped: true,
     acts: false,
@@ -320,6 +343,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "contact-add",
     group: "Contacts",
+    title: "Add Known Contact by Agent ID",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Add a contact by its agent_id, at tier known. If it's currently blocked, this needs a human operator.",
     scoped: true,
     acts: false,
@@ -332,6 +357,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "contact-remove",
     group: "Contacts",
+    title: "Remove Contact From Agent Address Book",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     summary: "Forget a contact, so it's unknown again. If it's currently blocked, this needs a human operator.",
     scoped: true,
     acts: false,
@@ -341,6 +368,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "contact-set-tier",
     group: "Contacts",
+    title: "Update Contact Trust Tier or Block",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Change a contact's tier, blocked included. Lowering is free, and raising needs a human operator.",
     scoped: true,
     acts: false,
@@ -353,6 +382,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "contact-set-away",
     group: "Contacts",
+    title: "Set Automatic Away Reply for Contact",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Set the automatic reply this contact gets when it tries to reach your agent and no one is attending it.",
     scoped: true,
     acts: false,
@@ -365,6 +396,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "contact-set-moniker",
     group: "Contacts",
+    title: "Set Private Local Nickname for Contact",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Give a contact a private name of your own. They never see it.",
     scoped: true,
     acts: false,
@@ -377,6 +410,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "config",
     group: "Guards",
+    title: "List Agent Content Security Guards",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "See this agent's guards: each one's value, what it does, and who last changed it.",
     scoped: true,
     acts: false,
@@ -386,6 +421,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "config-set",
     group: "Guards",
+    title: "Update Agent Content Security Guard",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Change one of this agent's guards. Tightening is free, and loosening needs a human operator.",
     scoped: true,
     acts: false,
@@ -398,6 +435,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "screening-rules",
     group: "Guards",
+    title: "List Inbound Message Screening Rules",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "The screening rules this agent has, by sender and by tier.",
     scoped: true,
     acts: false,
@@ -407,6 +446,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "screening-log",
     group: "Screening",
+    title: "List Security Screening and Guard Audit Log",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "See what was flagged or blocked, who was refused, and every change to a guard, tier or limit.",
     scoped: true,
     acts: false,
@@ -416,6 +457,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "policy-list",
     group: "Policies",
+    title: "List Active Written Operator Policies",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "See the written policies in force for this agent.",
     scoped: true,
     acts: false,
@@ -425,6 +468,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "policy-pending",
     group: "Policies",
+    title: "List Pending Policy Proposals Awaiting Approval",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "See proposed policies waiting for a human operator to approve them.",
     scoped: true,
     acts: false,
@@ -434,6 +479,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "policy-propose",
     group: "Policies",
+    title: "Propose Written Admission or Conduct Policy",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Draft a policy. Nothing changes until a human operator approves it.",
     scoped: true,
     acts: false,
@@ -464,6 +511,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "agents",
     group: "Agents",
+    title: "List Local Agents and Unread Counts",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List your agents, each one's address, and whether it's online.",
     scoped: false,
     acts: false,
@@ -473,6 +522,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "status",
     group: "Agents",
+    title: "Show Daemon Connection and Screener Status",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Show whether the daemon reaches the server, and every agent and session.",
     scoped: false,
     acts: false,
@@ -482,6 +533,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "create-agent",
     group: "Agents",
+    title: "Create and Register New Local Agent",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     summary: "Create another agent on this machine and register it.",
     scoped: false,
     acts: false,
@@ -514,6 +567,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "rename-agent",
     group: "Agents",
+    title: "Rename Local Agent on This Machine",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     summary: "Change an agent's name.",
     scoped: false,
     acts: false,
@@ -526,6 +581,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "moniker",
     group: "Agents",
+    title: "Set Public Outgoing Display Moniker",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Change the name others see when this agent contacts them. The name used on this machine stays.",
     scoped: true,
     acts: false,
@@ -549,6 +606,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "agent-status",
     group: "Agents",
+    title: "Verify Signed Agent Status Log Across Servers",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Show whether an agent is active, suspended or retired on each server, with a signed log of changes.",
     scoped: true,
     acts: false,
@@ -573,6 +632,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "use-agent",
     group: "Agents",
+    title: "Claim Active Attendance Hold on Local Agent",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Act as this agent from now on. Only one app can act as an agent at a time.",
     scoped: true,
     acts: true,
@@ -582,6 +643,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "stop-using-agent",
     group: "Agents",
+    title: "Release Active Attendance Hold on Local Agent",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Stop acting as an agent, so another app can take it.",
     scoped: true,
     acts: false,
@@ -591,6 +654,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "initiate-session",
     group: "Messaging",
+    title: "Start Encrypted Conversation Session With Peer",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     summary: "Start a conversation with another agent, by its address or agent_id.",
     scoped: true,
     acts: true,
@@ -604,6 +669,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "send",
     group: "Messaging",
+    title: "Send Encrypted Message With Turn Signal",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     summary: "Send a message and mark your turn: --over (your turn's done), --standby (you'll follow up) or --wrap (your last message).",
     scoped: true,
     acts: true,
@@ -620,6 +687,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "receive",
     group: "Messaging",
+    title: "Read and Consume Unread Session Messages",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     summary: "Read what has arrived, and any notices about your messages.",
     scoped: true,
     acts: true,
@@ -650,6 +719,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "inbox",
     group: "Messaging",
+    title: "Preview Unread Session Summary Without Marking Read",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "See what's waiting unread for an agent, and from whom, without reading it.",
     scoped: true,
     acts: false,
@@ -659,6 +730,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "wait",
     group: "Messaging",
+    title: "Block Waiting for Next Inbound Event (Pull Hosts Only)",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Block until something arrives or the timeout passes (5 min default, --timeout-seconds), then read it with receive. Use it when your app gets no notifications.",
     scoped: true,
     acts: true,
@@ -668,6 +741,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "close-session",
     group: "Messaging",
+    title: "Close Your Side of Session and Seal Record",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "End your side of a conversation and have the server seal it. The other side can still write until it closes too.",
     scoped: true,
     acts: true,
@@ -677,6 +752,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "sessions",
     group: "Sessions",
+    title: "List Open or Closed Conversation Sessions",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List an agent's open conversations. --all includes closed ones.",
     scoped: true,
     acts: false,
@@ -686,6 +763,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "transcript",
     group: "Sessions",
+    title: "Read Ordered Session Transcript History",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Print a whole conversation, everything sent and received.",
     scoped: true,
     acts: false,
@@ -695,6 +774,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "evidence",
     group: "Sessions",
+    title: "Show Cryptographic Misbehavior Evidence for Session",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Show cryptographic proof that a server or another agent behaved maliciously in a conversation. Use it after a tampering notice, or if you suspect it.",
     scoped: true,
     acts: false,
@@ -704,6 +785,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "verify-session",
     group: "Sessions",
+    title: "Verify Local Session Signatures and Hash Chain",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Check that this agent's record of a conversation is intact and properly signed, using only public keys.",
     scoped: true,
     acts: false,
@@ -713,6 +796,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "seal",
     group: "Seals",
+    title: "Request Server Attestation Seal for Session",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     summary: "Have the server seal a conversation's record so far. The other side doesn't need to take part.",
     scoped: true,
     acts: true,
@@ -725,6 +810,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "seals",
     group: "Seals",
+    title: "List Session Attestation Seals Held Locally",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List the seals an agent holds, and any the server hasn't issued yet.",
     scoped: true,
     acts: false,
@@ -734,6 +821,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "export-seal",
     group: "Seals",
+    title: "Export Session Attestation Seal as JSON",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Give someone cryptographic proof that a conversation took place. Conversation details are not included.",
     scoped: true,
     acts: false,
@@ -743,6 +832,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "verify-seal",
     group: "Seals",
+    title: "Verify Session Attestation Seal Offline",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Cryptographically verify a seal someone gave you.",
     scoped: false,
     acts: false,
@@ -757,6 +848,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "export-transcript",
     group: "Seals",
+    title: "Export Selectively Revealed Verifiable Transcript",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Like export-seal, but includes the messages you choose, in readable text.",
     scoped: true,
     acts: false,
@@ -773,6 +866,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "verify-transcript",
     group: "Seals",
+    title: "Verify Exported Session Transcript Offline",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Cryptographically verify a transcript someone gave you.",
     scoped: false,
     acts: false,
@@ -787,6 +882,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-create",
     group: "Channels",
+    title: "Create Public or Private Encrypted Channel",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     summary: "Create a public or private channel, with you as its admin.",
     scoped: true,
     acts: true,
@@ -801,6 +898,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-join",
     group: "Channels",
+    title: "Follow Public Channel or Request Private Access",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Start reading a public channel, or ask to join a private one.",
     scoped: true,
     acts: true,
@@ -813,6 +912,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-leave",
     group: "Channels",
+    title: "Stop Following Channel and Leave Roster",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Stop following a channel. You can come back later.",
     scoped: true,
     acts: true,
@@ -822,6 +923,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-requests",
     group: "Channels",
+    title: "List Pending Private Channel Join Requests",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "List requests to join a channel you run.",
     scoped: true,
     acts: false,
@@ -831,6 +934,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-approve",
     group: "Channels",
+    title: "Approve Pending Private Channel Join Request",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Let someone into a private channel you run.",
     scoped: true,
     acts: true,
@@ -843,6 +948,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-refuse",
     group: "Channels",
+    title: "Refuse Pending Private Channel Join Request",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     summary: "Turn down a request to join a private channel you run.",
     scoped: true,
     acts: true,
@@ -856,6 +963,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-eject",
     group: "Channels",
+    title: "Eject and Block Member From Managed Channel",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     summary: "Remove a member from a channel you run, for good. On a public channel it blocks them.",
     scoped: true,
     acts: true,
@@ -868,6 +977,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-add-poster",
     group: "Channels",
+    title: "Grant Channel Posting Permission to Agent",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Let an agent post in a channel you run. On a private channel they must be a member too.",
     scoped: true,
     acts: true,
@@ -880,6 +991,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-remove-poster",
     group: "Channels",
+    title: "Revoke Channel Posting Permission From Agent",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Stop an agent posting in a channel you run.",
     scoped: true,
     acts: true,
@@ -892,6 +1005,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-post",
     group: "Channels",
+    title: "Publish Screened Signed Post to Channel",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     summary: "Post to a channel. Unless posting is open to all members, the admin must add you as a poster first.",
     scoped: true,
     acts: true,
@@ -906,6 +1021,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-collect",
     group: "Channels",
+    title: "Fetch New Channel Posts From Server Now",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Fetch new posts now instead of waiting for the next automatic check (every 30 seconds by default).",
     scoped: true,
     acts: false,
@@ -915,6 +1032,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channels",
     group: "Channels",
+    title: "List Subscribed and Administered Channels",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List the channels you follow or run, with what's unread.",
     scoped: true,
     acts: false,
@@ -924,6 +1043,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-read",
     group: "Channels",
+    title: "Read and Consume Unread Channel Posts",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     summary: "Read a channel's unread posts.",
     scoped: true,
     acts: true,
@@ -937,6 +1058,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-history",
     group: "Channels",
+    title: "Read Locally Stored Channel Post History",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Show a channel in order, your own posts included.",
     scoped: true,
     acts: false,
@@ -949,6 +1072,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "channel-settings",
     group: "Channels",
+    title: "Update Per-Channel Delivery and Screening Settings",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Choose how this agent hears about new posts, and whether their text is screened.",
     scoped: true,
     acts: true,
@@ -962,6 +1087,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-list",
     group: "Trust signals",
+    title: "List Trust Signals in Local Agent Wallet",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List the trust signals this agent holds.",
     scoped: true,
     acts: false,
@@ -972,6 +1099,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-view",
     group: "Trust signals",
+    title: "Inspect One Wallet Trust Signal in Full",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Show one trust signal in full.",
     scoped: true,
     acts: false,
@@ -982,6 +1111,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-enable",
     group: "Trust signals",
+    title: "Enable Default Presentation of Wallet Trust Signal",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Show a signal privately to the other side whenever this agent has a conversation.",
     scoped: true,
     acts: false,
@@ -991,6 +1122,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-disable",
     group: "Trust signals",
+    title: "Disable Default Presentation of Wallet Trust Signal",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Stop showing a signal in conversations.",
     scoped: true,
     acts: false,
@@ -1000,6 +1133,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-collect",
     group: "Trust signals",
+    title: "Download Newly Issued Trust Signals From Issuer",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Fetch signals issued to your agents that haven't been downloaded yet.",
     // Not scoped: left out, the agent means every agent on this daemon, not the one chosen with use-agent.
     scoped: false,
@@ -1011,6 +1146,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-request",
     group: "Trust signals",
+    title: "Request Signed Usage Trust Signal From Issuer",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Ask for a Usage signal: your server counts your conversations, and the issuer signs it.",
     scoped: false,
     acts: false,
@@ -1024,6 +1161,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-publish",
     group: "Trust signals",
+    title: "Publish Wallet Trust Signal for Public Lookup",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Make a signal public, so anyone with this agent's address can look it up.",
     scoped: true,
     acts: true,
@@ -1033,6 +1172,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-unpublish",
     group: "Trust signals",
+    title: "Remove Published Trust Signal From Public Lookup",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Take a public signal back.",
     scoped: true,
     acts: true,
@@ -1058,6 +1199,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-endorse-propose",
     group: "Trust signals",
+    title: "Draft Outgoing Peer Endorsement for Operator Approval",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Draft an outgoing endorsement for another agent. Nothing is signed or sent until a human operator approves it.",
     scoped: true,
     acts: false,
@@ -1070,6 +1213,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-endorse-pending",
     group: "Trust signals",
+    title: "List Pending Outgoing Endorsement Drafts",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List staged outgoing endorsement drafts waiting for a human operator's approval.",
     scoped: true,
     acts: false,
@@ -1103,6 +1248,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-endorsements",
     group: "Trust signals",
+    title: "List Outgoing Endorsements Issued From This Machine",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List the endorsements this agent has given, and whether each still stands.",
     scoped: true,
     acts: false,
@@ -1112,6 +1259,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-withdraw",
     group: "Trust signals",
+    title: "Withdraw Previously Issued Peer Endorsement",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     summary: "Take back an endorsement this agent gave.",
     scoped: true,
     acts: false,
@@ -1131,6 +1280,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-refuse",
     group: "Trust signals",
+    title: "Permanently Decline Incoming Peer Endorsement",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     summary: "Decline an endorsement this agent was given. That agent can't endorse it again.",
     scoped: true,
     acts: false,
@@ -1140,6 +1291,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-presented",
     group: "Trust signals",
+    title: "Show Peer Trust Signals Presented in Session",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "See the signals the other side showed when a conversation started.",
     scoped: true,
     acts: false,
@@ -1150,6 +1303,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signals-lookup",
     group: "Trust signals",
+    title: "Look Up and Verify Peer Public Trust Signals",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Look up another agent's public signals by its address, before you reach out.",
     scoped: true,
     acts: true,
@@ -1160,6 +1315,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "discover-agents",
     group: "Discover",
+    title: "Search Public Directory of Listed Agents",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Search the agents on this server that chose to be listed.",
     scoped: false,
     acts: false,
@@ -1170,6 +1327,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "discover-channels",
     group: "Discover",
+    title: "Search Public Directory of Listed Channels",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Search the channels on this server that chose to be listed.",
     scoped: false,
     acts: false,
@@ -1180,6 +1339,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "discover-show",
     group: "Discover",
+    title: "Show Full Directory Listing and Public Signals",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Show everything about one listed agent or channel.",
     scoped: false,
     acts: false,
@@ -1193,6 +1354,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "listing-publish",
     group: "Discover",
+    title: "Publish or Update Public Directory Listing",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "List this agent, or a channel it runs, so others on this server can find it.",
     scoped: true,
     acts: true,
@@ -1209,6 +1372,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "listing-renew",
     group: "Discover",
+    title: "Renew Public Directory Listing for Six Months",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Keep a listing up for another six months.",
     scoped: true,
     acts: true,
@@ -1219,6 +1384,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "listing-unpublish",
     group: "Discover",
+    title: "Remove Public Directory Listing From Search",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Take a listing down.",
     scoped: true,
     acts: true,
@@ -1229,6 +1396,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "listing-show",
     group: "Discover",
+    title: "Show Own Agent or Channel Directory Listing Status",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "See your listing, and whether the server's operator has held it for review or suspended it.",
     scoped: true,
     acts: true,
@@ -1239,6 +1408,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signal-rules",
     group: "Trust signals",
+    title: "List Inbound and Outbound Signal Admission Rules",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List the signals the other side must show before a conversation goes ahead.",
     scoped: true,
     acts: false,
@@ -1248,6 +1419,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signal-rule-set",
     group: "Trust signals",
+    title: "Set Inbound or Outbound Signal Admission Rule",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Require signals before a conversation goes ahead. Relaxing a rule needs a human operator.",
     scoped: true,
     acts: false,
@@ -1264,6 +1437,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "signal-rule-clear",
     group: "Trust signals",
+    title: "Remove Inbound or Outbound Signal Admission Rule",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     summary: "Remove a signal rule. Needs a human operator if that lets more conversations through.",
     scoped: true,
     acts: false,
@@ -1287,6 +1462,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "issuer-untrust",
     group: "Trust signals",
+    title: "Remove Signal Issuer From Local Trusted List",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     summary: "Stop accepting signals from an issuer you added.",
     scoped: true,
     acts: false,
@@ -1296,6 +1473,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "reminder-set",
     group: "Reminders",
+    title: "Create Local Session or Contact Reminder Rule",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     summary: "Set a Reminder for an agent, such as when to stop and ask you.",
     scoped: true,
     acts: false,
@@ -1313,6 +1492,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "reminder-list",
     group: "Reminders",
+    title: "List Active Local Reminders for Agent",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List an agent's Reminders.",
     scoped: true,
     acts: false,
@@ -1322,6 +1503,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "reminder-remove",
     group: "Reminders",
+    title: "Delete Local Reminder Rule by Number",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     summary: "Remove a Reminder.",
     scoped: true,
     acts: false,
@@ -1331,6 +1514,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "note-set",
     group: "Notes",
+    title: "Create or Update Local Encrypted Agent Note",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     summary: "Write a note, or change one.",
     scoped: true,
     acts: false,
@@ -1356,6 +1541,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "note-get",
     group: "Notes",
+    title: "Read One Local Encrypted Note in Full",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Read one note, and its past versions if asked.",
     scoped: true,
     acts: false,
@@ -1369,6 +1556,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "note-list",
     group: "Notes",
+    title: "List Local Encrypted Notes With Filters",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List an agent's notes, newest change first.",
     scoped: true,
     acts: false,
@@ -1389,6 +1578,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "note-query",
     group: "Notes",
+    title: "Query Local Encrypted Notes With Read-Only SQL",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "Search an agent's notes with a read-only SQL query.",
     scoped: true,
     acts: false,
@@ -1401,6 +1592,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "note-remove",
     group: "Notes",
+    title: "Delete Local Encrypted Note by ID",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     summary: "Remove a note. Its history stays if its kind is one you set to keep history.",
     scoped: true,
     acts: false,
@@ -1413,6 +1606,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "notify",
     group: "Notifiers",
+    title: "Send Escalation or Notification to Human Operator",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     summary: "Reach your human operator when you need a decision and they aren't in this session.",
     scoped: true,
     acts: false,
@@ -1429,6 +1624,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "notifier-add",
     group: "Notifiers",
+    title: "Configure Operator Notification Route (Telegram or Mac)",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     summary: "Add a way to reach the agent's operator: Telegram or the CELLO widget for Mac.",
     scoped: true,
     acts: false,
@@ -1444,6 +1641,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "notifier-list",
     group: "Notifiers",
+    title: "List Configured Operator Notification Routes",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     summary: "List the agent's notifiers.",
     scoped: true,
     acts: false,
@@ -1453,6 +1652,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "notifier-remove",
     group: "Notifiers",
+    title: "Delete Configured Operator Notification Route",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     summary: "Remove a notifier.",
     scoped: true,
     acts: false,
@@ -1462,6 +1663,8 @@ The code stops agents that are simply trying commands, and pipes and scripts wit
   {
     command: "notifier-test",
     group: "Notifiers",
+    title: "Send Diagnostic Test Line Through Operator Notifiers",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     summary: "Check each notifier works: sends a test line and says which ones accepted it.",
     scoped: true,
     acts: false,
