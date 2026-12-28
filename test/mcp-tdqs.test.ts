@@ -69,6 +69,51 @@ void test("MCP tool descriptions and exposed parameters contain no CLI --flags o
   assert.match(execFileSync(process.execPath, [cliPath, "listing-show", "--help"], { encoding: "utf8" }), /--channel/);
 });
 
+void test("every cello_* tool cross-reference in descriptions resolves to a real registered MCP tool", () => {
+  const validTools = new Set(TOOL_OPERATIONS.map((op) => op.tool));
+  const mustRouteToSiblings = [
+    "cello_signals_presented",
+    "cello_reminder_set",
+    "cello_channel_collect",
+    "cello_discover_show",
+    "cello_signals_enable",
+    "cello_signals_lookup",
+    "cello_verify_seal",
+    "cello_verify_transcript",
+    "cello_agent_status",
+    "cello_channel_join",
+    "cello_channel_leave",
+    "cello_evidence",
+    "cello_note_get",
+    "cello_signal_rule_clear",
+    "cello_signals_request",
+    "cello_channel_add_poster",
+    "cello_channel_history",
+    "cello_channels",
+    "cello_contact_set_moniker",
+    "cello_note_query",
+    "cello_channel_create",
+    "cello_channel_requests",
+    "cello_notifier_add",
+  ];
+  for (const op of TOOL_OPERATIONS) {
+    const refs = [...op.description.matchAll(/\bcello_[a-z0-9_]+\b/g)].map((m) => m[0]);
+    for (const ref of refs) {
+      assert.equal(validTools.has(ref), true, `${op.tool} references unknown MCP tool "${ref}"`);
+    }
+    if (mustRouteToSiblings.includes(op.tool)) {
+      const siblingRefs = refs.filter((ref) => ref !== op.tool);
+      assert.ok(siblingRefs.length >= 1, `${op.tool} must reference at least one sibling MCP tool`);
+    }
+    for (const param of op.params) {
+      if (param.programOnly) continue;
+      for (const m of param.description.matchAll(/\bcello_[a-z0-9_]+\b/g)) {
+        assert.equal(validTools.has(m[0]), true, `${op.tool}.${param.name} references unknown MCP tool "${m[0]}"`);
+      }
+    }
+  }
+});
+
 void test("cello-mcp tools/list serves title and annotations over the MCP wire protocol", async () => {
   const client = new Client({ name: "tdqs-test", version: "1.0.0" });
   const transport = new StdioClientTransport({
