@@ -16,6 +16,9 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Checks, before anything is published
@@ -137,6 +140,8 @@ jobs:
     name: Publish the cli to npm (beta)
     needs: mac-app
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -201,3 +206,16 @@ jobs:
           done
           echo "FAIL: $name@$version is missing after 10 minutes. The version isn't burned, so re-run this job."
           exit 1
+
+      # Creates a beta pre-release on GitHub matching npm's beta dist-tag; npm-promote-latest flips it to latest.
+      - name: GitHub pre-release (beta)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "OK: GitHub release $TAG already exists"
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes --prerelease
+          fi

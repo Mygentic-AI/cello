@@ -22,3 +22,34 @@ test("the Mac app package has the cli's version, is the cli's optional dependenc
   assert.deepEqual(cli.optionalDependencies, { [mac.name]: "workspace:*" });
   assert.deepEqual([mac.os, mac.files, mac.dependencies], [["darwin"], ["CELLO.app"], undefined]);
 });
+
+test("server.json matches package.json version for MCP registry publishing", () => {
+  const pkgVersion = versionOf("../package.json");
+  const server = JSON.parse(readFileSync(new URL("../server.json", import.meta.url), "utf8")) as {
+    version: string;
+    packages?: Array<{ identifier: string; version: string }>;
+  };
+  assert.equal(server.version, pkgVersion);
+  assert.equal(server.packages?.[0]?.identifier, "@cello-protocol/cli");
+  assert.equal(server.packages?.[0]?.version, pkgVersion);
+});
+
+test("release workflows publish a GitHub pre-release on beta tags and promote it to latest without shell-interpolating expressions", () => {
+  const publishYml = readFileSync(new URL("../.github/workflows/publish.yml", import.meta.url), "utf8");
+  const promoteYml = readFileSync(new URL("../.github/workflows/npm-promote-latest.yml", import.meta.url), "utf8");
+
+  assert.match(publishYml, /^permissions:\n  contents: read$/m);
+  assert.match(publishYml, /permissions:\n      contents: write/);
+  assert.match(publishYml, /gh release create "\$TAG" -R "\$GITHUB_REPOSITORY" --verify-tag --title "\$TAG" --generate-notes --prerelease/);
+
+  assert.match(promoteYml, /^permissions:\n  contents: read$/m);
+  assert.match(promoteYml, /permissions:\n      contents: write/);
+  assert.match(promoteYml, /gh release edit "\$tag" -R "\$GITHUB_REPOSITORY" --prerelease=false --latest/);
+  assert.match(promoteYml, /gh release create "\$tag" -R "\$GITHUB_REPOSITORY" --verify-tag --title "\$tag" --generate-notes --latest/);
+
+  // Guard against GitHub Actions expression injection inside run: blocks.
+  for (const [name, yml] of [["publish.yml", publishYml], ["npm-promote-latest.yml", promoteYml]] as const) {
+    const runLines = yml.split("\n").filter((l) => /^\s{8,}(?!#).*\$\{\{/.test(l) && !/^\s+\w+:\s*\$\{\{/.test(l));
+    assert.deepEqual(runLines, [], `${name} must pass GitHub expressions via env:, not inline in run: lines`);
+  }
+});

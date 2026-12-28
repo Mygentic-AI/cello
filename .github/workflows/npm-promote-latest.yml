@@ -18,10 +18,15 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   promote:
     name: beta -> latest
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/setup-node@v4
         with:
@@ -32,6 +37,12 @@ jobs:
         env:
           CONFIRM: ${{ inputs.confirm_version }}
         run: |
+          case "$CONFIRM" in
+            ''|*[!0-9A-Za-z.-]*|-*)
+              echo "FAIL: invalid confirm_version '$CONFIRM'"
+              exit 1
+              ;;
+          esac
           actual=$(npm view @cello-protocol/cli@beta version)
           echo "cli beta = $actual, expected = $CONFIRM"
           if [ "$actual" != "$CONFIRM" ]; then
@@ -61,3 +72,15 @@ jobs:
           done
           echo "FAIL: cli latest never became $CONFIRM"
           exit 1
+
+      - name: Mark GitHub release as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIRM: ${{ inputs.confirm_version }}
+        run: |
+          tag="v$CONFIRM"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --prerelease=false --latest
+          else
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --title "$tag" --generate-notes --latest
+          fi
