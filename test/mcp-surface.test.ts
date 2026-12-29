@@ -1,0 +1,168 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { DaemonRefused } from "../src/ipc/client.ts";
+import { MCP_SURFACE_TOOLS, dispatchSurfaceTool, surfaceInputSchema, type McpSurfaceContext, type McpSurfaceTool } from "../src/mcp-tools.ts";
+
+function findTool(name: string): McpSurfaceTool {
+  const tool = MCP_SURFACE_TOOLS.find((t) => t.tool === name);
+  assert.ok(tool, `expected tool ${name} in MCP_SURFACE_TOOLS`);
+  return tool;
+}
+
+function makeRecorder(handler?: (method: string, params: Record<string, unknown>) => unknown): {
+  calls: Array<{ method: string; params: Record<string, unknown>; timeoutMs?: number }>;
+  acted: string[];
+  ctx: McpSurfaceContext;
+} {
+  const calls: Array<{ method: string; params: Record<string, unknown>; timeoutMs?: number }> = [];
+  const acted: string[] = [];
+  const ctx: McpSurfaceContext = {
+    async call(method, params, timeoutMs) {
+      calls.push({ method, params, ...(timeoutMs !== undefined ? { timeoutMs } : {}) });
+      return handler ? handler(method, params) : { ok: true };
+    },
+    async defaultAgent() {
+      return "sole-agent";
+    },
+    async onAct(agent) {
+      acted.push(agent);
+    },
+  };
+  return { calls, acted, ctx };
+}
+
+void test("surfaceInputSchema makes agent optional by default and omits it when omitAgent is true", () => {
+  const inbox = findTool("cello_inbox");
+  const defaultShape = surfaceInputSchema(inbox);
+  assert.ok("agent" in defaultShape);
+  assert.equal(defaultShape["agent"]?.isOptional(), true);
+
+  const singleAgentShape = surfaceInputSchema(inbox, { omitAgent: true });
+  assert.equal("agent" in singleAgentShape, false);
+});
+
+void test("dispatchSurfaceTool resolves defaultAgent, sets caller_surface=mcp, strips person_confirmed, and notifies onAct", async () => {
+  const send = findTool("cello_send");
+  const rec = makeRecorder();
+  await dispatchSurfaceTool(
+    send,
+    { session_id: "a".repeat(32), text: "hello", signal: "over", person_confirmed: true },
+    "mcp:test",
+    rec.ctx,
+  );
+  assert.equal(rec.calls.length, 1);
+  assert.equal(rec.calls[0]?.method, "send");
+  assert.deepEqual(rec.calls[0]?.params, {
+    caller: "mcp:test",
+    caller_surface: "mcp",
+    agent: "sole-agent",
+    session_id: "a".repeat(32),
+    text: "hello",
+    signal: "over",
+  });
+  assert.deepEqual(rec.acted, ["sole-agent"]);
+});
+
+void test("cello_channels returns channels alone or merges pending_requests when include_requests is true", async () => {
+  const ch = findTool("cello_channels");
+  const rec = makeRecorder((method) => {
+    if (method === "channels") return { channels: [{ channel_id: "c1", role: "admin" }, { channel_id: "c2", role: "member" }] };
+    if (method === "channel_requests") return { requests: [{ agent_id: "b".repeat(64) }] };
+    return {};
+  });
+
+  const basic = await dispatchSurfaceTool(ch, { agent: "ann" }, "mcp:1", rec.ctx);
+  assert.equal(rec.calls.length, 1);
+  assert.equal(rec.calls[0]?.method, "channels");
+  assert.ok("channels" in (basic as Record<string, unknown>));
+
+  const withReq = await dispatchSurfaceTool(ch, { agent: "ann", include_requests: true }, "mcp:1", rec.ctx) as {
+    pending_requests: Record<string, unknown>;
+  };
+  assert.equal(rec.calls.map((c) => c.method).join(","), "channels,channels,channel_requests");
+  assert.ok("c1" in withReq.pending_requests);
+  assert.equal("c2" in withReq.pending_requests, false);
+});
+
+void test("cello_channel_read syncs via channel_collect by default and skips collect when sync=false", async () => {
+  const tool = findTool("cello_channel_read");
+  const rec = makeRecorder();
+  await dispatchSurfaceTool(tool, { agent: "ann", channel_id: "c1", titles_only: true }, "mcp:1", rec.ctx);
+  assert.deepEqual(rec.calls.map((c) => c.method), ["channel_collect", "channel_read"]);
+  assert.equal(rec.calls[1]?.params["titles_only"], true);
+
+  rec.calls.length = 0;
+  await dispatchSurfaceTool(tool, { agent: "ann", channel_id: "c1", sync: false }, "mcp:1", rec.ctx);
+  assert.deepEqual(rec.calls.map((c) => c.method), ["channel_read"]);
+});
+
+void test("cello_channel_membership and cello_channel_moderate validate required per-action params and dispatch cleanly", async () => {
+  const mem = findTool("cello_channel_membership");
+  const mod = findTool("cello_channel_moderate");
+  const rec = makeRecorder();
+
+  await dispatchSurfaceTool(mem, { agent: "ann", action: "create", name: "ops", type: "private", posting: "curated" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(mod, { agent: "ann", action: "approve", channel_id: "c1", member: "a".repeat(64) }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(mod, { agent: "ann", action: "eject", channel_id: "c1", member: "b".repeat(64) }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(mod, { agent: "ann", action: "settings", channel_id: "c1", delivery: "push" }, "mcp:1", rec.ctx);
+  assert.deepEqual(rec.calls.map((c) => c.method), ["channel_create", "channel_approve", "channel_eject", "channel_settings"]);
+
+  await assert.rejects(
+    () => dispatchSurfaceTool(mod, { agent: "ann", action: "approve", channel_id: "c1" }, "mcp:1", rec.ctx),
+    (err: unknown) => err instanceof DaemonRefused && err.code === "bad_argument",
+  );
+});
+
+void test("cello_contacts and cello_contact_manage cover contacts, nicknames, and 1-way/2-way invites", async () => {
+  const contacts = findTool("cello_contacts");
+  const manage = findTool("cello_contact_manage");
+  const rec = makeRecorder();
+
+  await dispatchSurfaceTool(contacts, { agent: "ann", include_invite: true }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(manage, { agent: "ann", action: "create_two_way_invite", uses: 3, ttl: "7d" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(manage, { agent: "ann", action: "use_invite", code: "ABCDEFG" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(manage, { agent: "ann", action: "rotate_invite" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(manage, { agent: "ann", action: "revoke_invite", code: "ABCDEFG" }, "mcp:1", rec.ctx);
+
+  assert.deepEqual(rec.calls.map((c) => c.method), ["contacts", "invite", "invite", "invite_use", "invite", "invite"]);
+  assert.equal(rec.calls[2]?.params["two_way"], true);
+  assert.equal(rec.calls[2]?.params["uses"], 3);
+  assert.equal(rec.calls[4]?.params["new"], true);
+  assert.equal(rec.calls[5]?.params["revoke"], true);
+});
+
+void test("cello_discover, cello_listing, cello_signals_*, cello_notes_*, cello_reminders_*, cello_agent_info, cello_proof_read dispatch all actions", async () => {
+  const rec = makeRecorder();
+
+  await dispatchSurfaceTool(findTool("cello_discover"), { agent: "ann", action: "agents", tags: "cello" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_discover"), { agent: "ann", action: "my_listing" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_listing"), { agent: "ann", action: "publish", name: "Ann" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_signals_read"), { agent: "ann", action: "lookup", address: "a@b" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_signals_manage"), { agent: "ann", action: "request", kind: "usage" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_signals_endorse"), { agent: "ann", action: "propose", subject: "a".repeat(64), statement: "solid" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_notes_read"), { agent: "ann", action: "query", sql: "SELECT id FROM notes" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_notes_write"), { agent: "ann", action: "set", body: "hi", kind: "state" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_reminders_read"), { agent: "ann" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_reminders_write"), { agent: "ann", action: "remove", reminder: 3 }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_agent_info"), { section: "agents" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_agent_info"), { agent: "ann", section: "policies" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_proof_read"), { agent: "ann", action: "verify_session", session_id: "a".repeat(32) }, "mcp:1", rec.ctx);
+
+  assert.deepEqual(rec.calls.map((c) => c.method), [
+    "discover_agents",
+    "listing_show",
+    "listing_publish",
+    "signals_lookup",
+    "signals_request",
+    "signals_endorse_propose",
+    "note_query",
+    "note_set",
+    "reminder_list",
+    "reminder_remove",
+    "agents",
+    "policy_list",
+    "verify_session",
+  ]);
+  // section: "agents" must not invoke defaultAgent() or require agent
+  assert.deepEqual(rec.calls[10]?.params, {});
+});

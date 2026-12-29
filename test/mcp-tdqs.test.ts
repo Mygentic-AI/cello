@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { OPERATIONS } from "../src/ipc/operations.ts";
-import { TOOL_OPERATIONS, inputSchema } from "../src/mcp-tools.ts";
+import { MCP_SURFACE_TOOLS, TOOL_OPERATIONS, inputSchema, surfaceInputSchema } from "../src/mcp-tools.ts";
 
 const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const mcpPath = fileURLToPath(new URL("../src/mcp.ts", import.meta.url));
@@ -117,8 +117,34 @@ void test("every cello_* tool cross-reference in descriptions resolves to a real
   }
 });
 
-void test("cello-mcp tools/list serves title and annotations over the MCP wire protocol", async () => {
-  const client = new Client({ name: "tdqs-test", version: "1.0.0" });
+void test("cello-mcp default tools/list serves the 28 consolidated tools with titles, annotations, and zero dangling refs", async () => {
+  const validSurfaceTools = new Set(MCP_SURFACE_TOOLS.map((t) => t.tool));
+  assert.equal(MCP_SURFACE_TOOLS.length, 28);
+  const seenTitles = new Set<string>();
+  for (const tool of MCP_SURFACE_TOOLS) {
+    assert.ok(tool.title.trim().length > tool.tool.length, `${tool.tool} title must be longer than tool name`);
+    assert.equal(seenTitles.has(tool.title), false, `duplicate surface title "${tool.title}"`);
+    seenTitles.add(tool.title);
+    assert.equal(tool.annotations.readOnlyHint && tool.annotations.destructiveHint, false, `${tool.tool} cannot be both readOnly and destructive`);
+    assert.equal(tool.annotations.readOnlyHint && tool.acts, false, `${tool.tool} cannot be readOnly while acts: true`);
+    assert.equal(tool.description.includes("\u2014"), false, `${tool.tool} description must not contain em-dashes`);
+    assert.equal(/\bcello\s+[a-z-]+/i.test(tool.description), false, `${tool.tool} description must not reference CLI command syntax`);
+    assert.equal(/\bCLI\b/.test(tool.description), false, `${tool.tool} description must stay mode-neutral without 'CLI'`);
+    for (const m of tool.description.matchAll(/\bcello_[A-Za-z0-9_]+\b/g)) {
+      assert.equal(validSurfaceTools.has(m[0]), true, `${tool.tool} references unknown surface tool "${m[0]}"`);
+    }
+    const shape = surfaceInputSchema(tool);
+    for (const [paramName, schema] of Object.entries(shape)) {
+      const desc = schema.description ?? ("unwrap" in schema && typeof schema.unwrap === "function" ? (schema.unwrap() as { description?: string }).description : undefined);
+      assert.ok(typeof desc === "string" && desc.trim().length > 0, `${tool.tool}.${paramName} must have a schema description`);
+      assert.equal(desc.includes("\u2014"), false, `${tool.tool}.${paramName} description must not contain em-dashes`);
+      for (const m of desc.matchAll(/\bcello_[A-Za-z0-9_]+\b/g)) {
+        assert.equal(validSurfaceTools.has(m[0]), true, `${tool.tool}.${paramName} references unknown surface tool "${m[0]}"`);
+      }
+    }
+  }
+
+  const client = new Client({ name: "tdqs-test-default", version: "1.0.0" });
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [mcpPath],
@@ -127,7 +153,7 @@ void test("cello-mcp tools/list serves title and annotations over the MCP wire p
   try {
     await client.connect(transport);
     const { tools } = await client.listTools();
-    assert.equal(tools.length, TOOL_OPERATIONS.length);
+    assert.equal(tools.length, MCP_SURFACE_TOOLS.length);
     for (const tool of tools) {
       assert.ok(typeof tool.title === "string" && tool.title.length > tool.name.length, `wire tool ${tool.name} missing title`);
       assert.ok(tool.annotations, `wire tool ${tool.name} missing annotations`);
@@ -140,6 +166,22 @@ void test("cello-mcp tools/list serves title and annotations over the MCP wire p
         assert.ok(typeof propSchema.description === "string" && propSchema.description.length > 0, `wire ${tool.name}.${propName} missing description`);
       }
     }
+  } finally {
+    await client.close();
+  }
+});
+
+void test("cello-mcp --legacy-tools serves all legacy tools over the MCP wire protocol", async () => {
+  const client = new Client({ name: "tdqs-test-legacy", version: "1.0.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [mcpPath, "--legacy-tools"],
+    stderr: "pipe",
+  });
+  try {
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+    assert.equal(tools.length, TOOL_OPERATIONS.length);
   } finally {
     await client.close();
   }

@@ -4,6 +4,13 @@ import { DaemonGone, DaemonRefused } from "./ipc/client.ts";
 import { DEFAULT_WAIT_SECONDS, OPERATIONS, type Operation, type Param, type ToolAnnotations, hasTool } from "./ipc/operations.ts";
 
 export type { ToolAnnotations };
+export {
+  MCP_SURFACE_TOOLS,
+  dispatchSurfaceTool,
+  surfaceInputSchema,
+  type McpSurfaceContext,
+  type McpSurfaceTool,
+} from "./mcp-surface.ts";
 export const TOOL_OPERATIONS: readonly Operation[] = OPERATIONS.filter(hasTool);
 
 export type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
