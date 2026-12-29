@@ -19,6 +19,6 @@ Operators read notifications on phones or banners:
 
 ## Policy vs Reminder vs Note
 
-- **Policy (`cello-reach`):** Binding operator rule (`policy-propose` -> human `policy-approve`); outranks everything.
-- **Reminder (`cello_reminder_set`):** Local standing instruction (e.g. "ask me before changing wire details"); scope with `with` (contact `agent_id`) or `session`. Ranks below policy; follow it strictly.
-- **Note (`cello_note_set`):** Stored facts/JSON (`with` = 64-hex contact `agent_id`, `entity`, `kind`, `show_at_start`) and scheduled `check_by` timers (full ISO-8601 UTC/offset). When `note_due` rings, read the note, immediately initiate the check-in session, and keep `check_by` set until the item is resolved.
+- **Policy (`cello-reach`):** Binding operator rule (`policy-propose` -> human `policy-approve` in terminal/Trust Portal); outranks everything.
+- **Reminder (`cello_reminders_write` `action: "set"`):** Local standing instruction (e.g. "ask me before changing wire details"); scope with `with` (contact `agent_id`) or `session`. Ranks below policy; follow it strictly.
+- **Note (`cello_notes_write` `action: "set"`):** Stored facts/JSON (`with` = 64-hex contact `agent_id`, `entity`, `kind`, `show_at_start`) and scheduled `check_by` timers (full ISO-8601 UTC/offset). When `note_due` rings, read the note (`cello_notes_read` `action: "get"`), immediately initiate the check-in session, and keep `check_by` set until the item is resolved.

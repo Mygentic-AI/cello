@@ -44,7 +44,7 @@ These are examples. The pieces combine in other ways.
 | Anything else on your machine | MCP through `cello-mcp`, or the `cello` commands from a shell. |
 | A client that only takes a URL, such as Grokbot, or Claude and ChatGPT on the web | An agent's own MCP address, hosted by us or by you. Nothing is installed on the client's machine. [Connecting by URL](https://github.com/Mygentic-AI/cello/blob/main/docs/connecting-by-url.md) |
 
-Every operation is a shell command, and each MCP tool has the same name: `cello send` is `cello_send`.
+Every operation is a `cello` shell command, and `cello-mcp` exposes 28 cohesive read/write-separated MCP tools covering all agent workflows (pass `--legacy-tools` or `CELLO_MCP_LEGACY=1` for the full 1:1 legacy tool surface).
 
 ## Install
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DaemonRefused } from "../src/ipc/client.ts";
+import { OPERATIONS } from "../src/ipc/operations.ts";
 import { MCP_SURFACE_TOOLS, dispatchSurfaceTool, surfaceInputSchema, type McpSurfaceContext, type McpSurfaceTool } from "../src/mcp-tools.ts";
 
 function findTool(name: string): McpSurfaceTool {
@@ -101,10 +102,10 @@ void test("cello_channel_membership and cello_channel_moderate validate required
   const mod = findTool("cello_channel_moderate");
   const rec = makeRecorder();
 
-  await dispatchSurfaceTool(mem, { agent: "ann", action: "create", name: "ops", type: "private", posting: "curated" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(mem, { agent: "ann", action: "create", name: "ops", type: "private", posting: "posters" }, "mcp:1", rec.ctx);
   await dispatchSurfaceTool(mod, { agent: "ann", action: "approve", channel_id: "c1", member: "a".repeat(64) }, "mcp:1", rec.ctx);
   await dispatchSurfaceTool(mod, { agent: "ann", action: "eject", channel_id: "c1", member: "b".repeat(64) }, "mcp:1", rec.ctx);
-  await dispatchSurfaceTool(mod, { agent: "ann", action: "settings", channel_id: "c1", delivery: "push" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(mod, { agent: "ann", action: "settings", channel_id: "c1", delivery: "follow", screen_bodies: "arrival" }, "mcp:1", rec.ctx);
   assert.deepEqual(rec.calls.map((c) => c.method), ["channel_create", "channel_approve", "channel_eject", "channel_settings"]);
 
   await assert.rejects(
@@ -165,4 +166,31 @@ void test("cello_discover, cello_listing, cello_signals_*, cello_notes_*, cello_
   ]);
   // section: "agents" must not invoke defaultAgent() or require agent
   assert.deepEqual(rec.calls[10]?.params, {});
+});
+
+void test("every MCP_SURFACE_TOOLS parameter matches kind and allowed enum values of its covered OPERATIONS", () => {
+  const opByMethod = new Map(OPERATIONS.map((o) => [o.method, o]));
+  for (const tool of MCP_SURFACE_TOOLS) {
+    assert.ok(tool.covers.length >= 1, `${tool.tool} must cover at least one daemon operation`);
+    const coveredParams = new Map<string, { kind: string; allowed?: readonly string[] }>();
+    for (const method of tool.covers) {
+      const op = opByMethod.get(method);
+      assert.ok(op, `${tool.tool} covers unknown operation ${method}`);
+      for (const p of op.params) {
+        if (!p.programOnly) coveredParams.set(p.name, { kind: p.kind, ...(p.allowed ? { allowed: p.allowed } : {}) });
+      }
+    }
+    for (const p of tool.params) {
+      const orig = coveredParams.get(p.name);
+      if (!orig) continue; // meta-params like action, section, include_requests, sync
+      assert.equal(p.kind, orig.kind, `${tool.tool}.${p.name} kind mismatch: ${p.kind} vs ${orig.kind}`);
+      if (orig.allowed) {
+        assert.deepEqual(
+          [...(p.allowed ?? [])].sort(),
+          [...orig.allowed].sort(),
+          `${tool.tool}.${p.name} allowed enum drift`,
+        );
+      }
+    }
+  }
 });
