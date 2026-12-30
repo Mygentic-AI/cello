@@ -813,6 +813,14 @@ export function surfaceInputSchema(tool: McpSurfaceTool, options?: { omitAgent?:
   return shape;
 }
 
+export function legacyToolMigrationHint(toolName: string): string | undefined {
+  const op = OPERATIONS.find((o) => o.tool === toolName);
+  if (!op) return undefined;
+  const replacement = MCP_SURFACE_TOOLS.find((t) => t.covers.includes(op.method));
+  if (!replacement || replacement.tool === toolName) return undefined;
+  return `Tool '${toolName}' was consolidated into '${replacement.tool}' in CELLO 0.0.355. Call '${replacement.tool}' instead (check its input schema for the right action/section, or update your CELLO plugin/skills).`;
+}
+
 export async function dispatchSurfaceTool(
   tool: McpSurfaceTool,
   args: Record<string, unknown>,

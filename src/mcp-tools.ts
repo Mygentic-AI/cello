@@ -7,6 +7,7 @@ export type { ToolAnnotations };
 export {
   MCP_SURFACE_TOOLS,
   dispatchSurfaceTool,
+  legacyToolMigrationHint,
   surfaceInputSchema,
   type McpSurfaceContext,
   type McpSurfaceTool,

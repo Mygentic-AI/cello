@@ -27,7 +27,7 @@ import { celloHome, databasePath, endpointIsFile, holdsOldVersion, ipcKeyPath, o
 import { TELEGRAM } from "./telegram.ts";
 import { Store } from "./store.ts";
 import { daemonServiceStatus } from "./service.ts";
-import { DaemonUpdater, readUpdateState, recordBootStart } from "./updater.ts";
+import { DaemonUpdater, currentCliVersion, readUpdateState, recordBootStart } from "./updater.ts";
 
 const home = celloHome();
 if (holdsOldVersion(home)) {
@@ -433,7 +433,16 @@ async function handle(socket: Socket | undefined, method: string, params: Record
       // A fact about this thread, measured here. It's the longest it has been held up since the last time anyone asked.
       const longestStallMs = Math.max(0, Math.round(mainThreadDelay.max / 1e6 - STALL_RESOLUTION_MS));
       mainThreadDelay.reset();
-      return { pid: process.pid, home, main_thread: { longest_stall_ms: longestStallMs }, account_page: accountPageState, update: readUpdateState(home), ...(engine.status() as object) };
+      const rawUpdate = readUpdateState(home);
+      const runningVersion = currentCliVersion();
+      const restartRequired = Boolean(rawUpdate.lastUpdatedTo && rawUpdate.lastUpdatedTo !== runningVersion);
+      const update = {
+        ...rawUpdate,
+        runningVersion,
+        serviceEnabled: daemonServiceStatus().installed,
+        ...(restartRequired ? { restartRequired: true } : {}),
+      };
+      return { pid: process.pid, home, main_thread: { longest_stall_ms: longestStallMs }, account_page: accountPageState, update, ...(engine.status() as object) };
     }
     // The link carries the secret, so it goes only to a person at a terminal.
     case "dashboard": {

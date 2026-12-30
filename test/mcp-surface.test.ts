@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DaemonRefused } from "../src/ipc/client.ts";
 import { OPERATIONS } from "../src/ipc/operations.ts";
-import { MCP_SURFACE_TOOLS, dispatchSurfaceTool, surfaceInputSchema, type McpSurfaceContext, type McpSurfaceTool } from "../src/mcp-tools.ts";
+import { MCP_SURFACE_TOOLS, dispatchSurfaceTool, legacyToolMigrationHint, surfaceInputSchema, type McpSurfaceContext, type McpSurfaceTool } from "../src/mcp-tools.ts";
 
 function findTool(name: string): McpSurfaceTool {
   const tool = MCP_SURFACE_TOOLS.find((t) => t.tool === name);
@@ -263,4 +263,15 @@ void test("every MCP_SURFACE_TOOLS parameter matches kind and allowed enum value
       }
     }
   }
+});
+
+void test("legacyToolMigrationHint maps removed 0.0.354 tool names to their consolidated 28-tool replacement", () => {
+  assert.match(legacyToolMigrationHint("cello_contact_add") ?? "", /cello_contact_manage/);
+  assert.match(legacyToolMigrationHint("cello_channel_create") ?? "", /cello_channel_membership/);
+  assert.match(legacyToolMigrationHint("cello_note_set") ?? "", /cello_notes_write/);
+  assert.match(legacyToolMigrationHint("cello_discover_agents") ?? "", /cello_discover/);
+  // Unchanged core tools and unknown names return undefined.
+  assert.equal(legacyToolMigrationHint("cello_send"), undefined);
+  assert.equal(legacyToolMigrationHint("cello_channel_post"), undefined);
+  assert.equal(legacyToolMigrationHint("totally_unknown_tool"), undefined);
 });

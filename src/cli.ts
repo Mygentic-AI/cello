@@ -758,6 +758,27 @@ async function main(): Promise<void> {
       ask: askTerminal,
       caller: CALLER,
       rememberAgent: (agentId) => writeFileSync(currentAgentFile(), `${agentId}\n`, { mode: 0o600 }),
+      enableService: async () => {
+        const current = daemonServiceStatus();
+        if (!current.supported || current.installed) return current;
+        try {
+          const running = await IpcClient.connect(socketPath());
+          await running.call("shutdown", { reason: "upgrade" });
+          running.close();
+          for (let i = 0; i < 30; i++) {
+            await new Promise((r) => setTimeout(r, 100));
+            try {
+              const probe = await IpcClient.connect(socketPath());
+              probe.close();
+            } catch {
+              break;
+            }
+          }
+        } catch (err: unknown) {
+          if (!(err instanceof DaemonGone)) throw err;
+        }
+        return enableDaemonService();
+      },
     });
     return;
   }

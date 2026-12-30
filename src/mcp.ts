@@ -8,6 +8,7 @@ import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { DAEMON_STOPPED_DOORBELL, channelNoticeDoorbell, policyDoorbell } from "./guidance.ts";
 import { logEvent } from "./daemon/log.ts";
 import { celloHome, socketPath } from "./daemon/paths.ts";
@@ -23,6 +24,7 @@ import {
   callLimitMs,
   dispatchSurfaceTool,
   inputSchema,
+  legacyToolMigrationHint,
   surfaceInputSchema,
   toolParams,
   type McpSurfaceTool,
@@ -287,6 +289,26 @@ if (LEGACY_TOOLS) {
       },
       (args: Record<string, unknown>) => asResult(() => runSurface(tool, args)),
     );
+  }
+
+  // Wrap CallTool so stale skills/prompts calling removed v0.0.354 tool names get a clear pointer to the new consolidated tool.
+  const registeredNames = new Set(MCP_SURFACE_TOOLS.filter((t) => !allowedTools || allowedTools.includes(t.tool)).map((t) => t.tool));
+  const rawHandlers = (server.server as unknown as { _requestHandlers?: Map<string, (req: unknown, extra: unknown) => Promise<unknown>> })._requestHandlers;
+  const origCallTool = rawHandlers?.get(CallToolRequestSchema.shape.method.value);
+  if (origCallTool) {
+    server.server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
+      const name = req.params?.name;
+      if (typeof name === "string" && !registeredNames.has(name)) {
+        const hint = legacyToolMigrationHint(name);
+        if (hint) {
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify({ error: "tool_consolidated", message: hint }) }],
+            isError: true,
+          };
+        }
+      }
+      return origCallTool(req, extra) as ReturnType<Parameters<typeof server.server.setRequestHandler<typeof CallToolRequestSchema>>[1]>;
+    });
   }
 }
 

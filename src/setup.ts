@@ -54,6 +54,7 @@ At a terminal it asks for the agent's name, your email and the emailed code, one
   --concierge  The agent to call at the end. Give none to skip the call this once, and keep the setting as it is.
   --yes        Start the daemon without asking.
   --install-mcp  Find Claude Code, Claude Desktop, ChatGPT Desktop and Antigravity on this machine, connect each one, and say what changed. Without it, setup only prints the Claude Code commands.
+  --no-service   Do not register the background OS service (LaunchAgent on macOS, systemd user service on Linux) for auto-start and automatic restarts after updates.
   --json       Answer in JSON.
 `;
 
@@ -61,6 +62,7 @@ export interface SetupHost {
   startDaemon(server: string | undefined): Promise<IpcClient>;
   ask(question: string): Promise<string>;
   rememberAgent(agentId: string): void;
+  enableService?: () => Promise<{ installed: boolean; supported: boolean; label?: string; unitPath?: string } | undefined>;
   caller: string;
   isTTY?: boolean;
   say?: (line: string) => void;
@@ -75,7 +77,7 @@ class SetupFailed extends Error {
 }
 
 function options(args: string[]): Record<string, string | true> {
-  const known: Record<string, boolean> = { code: true, name: true, email: true, "email-code": true, invite: true, server: true, issuer: true, concierge: true, yes: false, json: false, "install-mcp": false };
+  const known: Record<string, boolean> = { code: true, name: true, email: true, "email-code": true, invite: true, server: true, issuer: true, concierge: true, yes: false, json: false, "install-mcp": false, "no-service": false };
   const found: Record<string, string | true> = {};
   for (let i = 0; i < args.length; i++) {
     const name = (args[i] as string).replace(/^--/, "");
@@ -436,6 +438,21 @@ export async function setup(args: string[], host: SetupHost): Promise<number> {
       }
     }
     if (reply && !reply.replied) throw new SetupFailed("concierge_silent", `Your agent is set up, and CELLO Hello World didn't answer: ${reply.problem as string}. Run the same command again to retry. Nothing is lost.`);
+
+    let serviceEnabled: { installed: boolean; supported: boolean; label?: string; unitPath?: string } | undefined;
+    if (flags["no-service"] !== true && process.env["CELLO_HOSTED"] !== "1" && host.enableService) {
+      try {
+        // Close our IPC client first so handing off to LaunchAgent/systemd never races on the socket.
+        client.close();
+        client = undefined;
+        serviceEnabled = await host.enableService();
+        if (serviceEnabled?.installed) {
+          say(`Background service enabled (${serviceEnabled.label ?? "cello-daemon"}) for auto-start and automatic updates.`);
+        }
+      } catch {
+        // Non-fatal (e.g. headless container without systemd user session or LaunchAgent).
+      }
+    }
 
     const installed = flags["install-mcp"] === true ? installMcp() : null;
     for (const line of installed ?? []) say(`${line.app}: ${line.outcome.replace("_", " ")}. ${line.detail}`);
