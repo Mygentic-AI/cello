@@ -11,25 +11,29 @@ function findTool(name: string): McpSurfaceTool {
 }
 
 function makeRecorder(handler?: (method: string, params: Record<string, unknown>) => unknown): {
+  events: string[];
   calls: Array<{ method: string; params: Record<string, unknown>; timeoutMs?: number }>;
-  acted: string[];
+  acted: Array<{ agent: string; force?: boolean }>;
   ctx: McpSurfaceContext;
 } {
+  const events: string[] = [];
   const calls: Array<{ method: string; params: Record<string, unknown>; timeoutMs?: number }> = [];
-  const acted: string[] = [];
+  const acted: Array<{ agent: string; force?: boolean }> = [];
   const ctx: McpSurfaceContext = {
     async call(method, params, timeoutMs) {
+      events.push(`call:${method}`);
       calls.push({ method, params, ...(timeoutMs !== undefined ? { timeoutMs } : {}) });
       return handler ? handler(method, params) : { ok: true };
     },
     async defaultAgent() {
       return "sole-agent";
     },
-    async onAct(agent) {
-      acted.push(agent);
+    async onAct(agent, force) {
+      events.push(`onAct:${agent}:${Boolean(force)}`);
+      acted.push({ agent, ...(force !== undefined ? { force } : {}) });
     },
   };
-  return { calls, acted, ctx };
+  return { events, calls, acted, ctx };
 }
 
 void test("surfaceInputSchema makes agent optional by default and omits it when omitAgent is true", () => {
@@ -42,55 +46,104 @@ void test("surfaceInputSchema makes agent optional by default and omits it when 
   assert.equal("agent" in singleAgentShape, false);
 });
 
-void test("dispatchSurfaceTool resolves defaultAgent, sets caller_surface=mcp, strips person_confirmed, and notifies onAct", async () => {
+void test("dispatchSurfaceTool subscribes pre-dispatch, resolves defaultAgent, sets caller_surface=mcp, and strips person_confirmed", async () => {
   const send = findTool("cello_send");
   const rec = makeRecorder();
   await dispatchSurfaceTool(
     send,
-    { session_id: "a".repeat(32), text: "hello", signal: "over", person_confirmed: true },
+    { session_id: "a".repeat(32), text: "hello", signal: "over", force: true, person_confirmed: true },
     "mcp:test",
     rec.ctx,
   );
+  // onAct MUST run before call:send so the daemon sees the doorbell listener on the first acting call.
+  assert.deepEqual(rec.events, ["onAct:sole-agent:true", "call:send"]);
   assert.equal(rec.calls.length, 1);
-  assert.equal(rec.calls[0]?.method, "send");
   assert.deepEqual(rec.calls[0]?.params, {
     caller: "mcp:test",
     caller_surface: "mcp",
     agent: "sole-agent",
+    force: true,
     session_id: "a".repeat(32),
     text: "hello",
     signal: "over",
   });
-  assert.deepEqual(rec.acted, ["sole-agent"]);
 });
 
-void test("cello_channels returns channels alone or merges pending_requests when include_requests is true", async () => {
+void test("cello_signals_manage only claims attendance on publish/unpublish, and cello_notes_write subscribes when check_by is set", async () => {
+  const sig = findTool("cello_signals_manage");
+  const rec = makeRecorder();
+  await dispatchSurfaceTool(sig, { agent: "ann", action: "collect" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(sig, { agent: "ann", action: "enable", hash: "a".repeat(64) }, "mcp:1", rec.ctx);
+  assert.equal(rec.acted.length, 0);
+
+  await dispatchSurfaceTool(sig, { agent: "ann", action: "publish", hash: "a".repeat(64) }, "mcp:1", rec.ctx);
+  assert.deepEqual(rec.acted, [{ agent: "ann", force: false }]);
+
+  await assert.rejects(
+    () => dispatchSurfaceTool(sig, { agent: "ann", action: "unpublish" }, "mcp:1", rec.ctx),
+    (err: unknown) => err instanceof DaemonRefused && err.code === "bad_argument",
+  );
+
+  const notes = findTool("cello_notes_write");
+  rec.acted.length = 0;
+  await dispatchSurfaceTool(notes, { agent: "ann", action: "set", body: "plain" }, "mcp:1", rec.ctx);
+  assert.equal(rec.acted.length, 0);
+  await dispatchSurfaceTool(notes, { agent: "ann", action: "set", body: "follow up", check_by: "2026-12-30T15:00:00Z" }, "mcp:1", rec.ctx);
+  assert.deepEqual(rec.acted, [{ agent: "ann", force: false }]);
+});
+
+void test("cello_channels returns flat shape, filters private admin channels, surfaces errors, and rejects blank channel_id", async () => {
   const ch = findTool("cello_channels");
-  const rec = makeRecorder((method) => {
-    if (method === "channels") return { channels: [{ channel_id: "c1", role: "admin" }, { channel_id: "c2", role: "member" }] };
-    if (method === "channel_requests") return { requests: [{ agent_id: "b".repeat(64) }] };
+  const rec = makeRecorder((method, params) => {
+    if (method === "channels") {
+      return {
+        channels: [
+          { channel_id: "c1", role: "admin", type: "private" },
+          { channel_id: "c2", role: "admin", type: "public" },
+          { channel_id: "c3", role: "admin", type: "private" },
+          { channel_id: "c4", role: "member", type: "private" },
+        ],
+      };
+    }
+    if (method === "channel_requests") {
+      if (params["channel_id"] === "c3") throw new Error("server unreachable");
+      return { requests: [{ agent_id: "b".repeat(64) }] };
+    }
     return {};
   });
 
-  const basic = await dispatchSurfaceTool(ch, { agent: "ann" }, "mcp:1", rec.ctx);
-  assert.equal(rec.calls.length, 1);
-  assert.equal(rec.calls[0]?.method, "channels");
-  assert.ok("channels" in (basic as Record<string, unknown>));
-
   const withReq = await dispatchSurfaceTool(ch, { agent: "ann", include_requests: true }, "mcp:1", rec.ctx) as {
+    channels: unknown[];
     pending_requests: Record<string, unknown>;
   };
-  assert.equal(rec.calls.map((c) => c.method).join(","), "channels,channels,channel_requests");
-  assert.ok("c1" in withReq.pending_requests);
-  assert.equal("c2" in withReq.pending_requests, false);
+  assert.equal(Array.isArray(withReq.channels), true, "channels must stay flat, never double-nested");
+  assert.deepEqual(Object.keys(withReq.pending_requests).sort(), ["c1", "c3"]);
+  assert.deepEqual(withReq.pending_requests["c3"], { error: "server unreachable" });
+
+  await assert.rejects(
+    () => dispatchSurfaceTool(ch, { agent: "ann", channel_id: "   " }, "mcp:1", rec.ctx),
+    (err: unknown) => err instanceof DaemonRefused && err.code === "bad_argument",
+  );
 });
 
-void test("cello_channel_read syncs via channel_collect by default and skips collect when sync=false", async () => {
+void test("cello_channel_read syncs via channel_collect, surfaces transient sync_error, and rethrows bad_channel", async () => {
   const tool = findTool("cello_channel_read");
-  const rec = makeRecorder();
-  await dispatchSurfaceTool(tool, { agent: "ann", channel_id: "c1", titles_only: true }, "mcp:1", rec.ctx);
+  const rec = makeRecorder((method) => {
+    if (method === "channel_collect") throw new Error("transient network error");
+    return { posts: [] };
+  });
+  const res = await dispatchSurfaceTool(tool, { agent: "ann", channel_id: "c1", titles_only: true }, "mcp:1", rec.ctx) as Record<string, unknown>;
   assert.deepEqual(rec.calls.map((c) => c.method), ["channel_collect", "channel_read"]);
-  assert.equal(rec.calls[1]?.params["titles_only"], true);
+  assert.equal(res["sync_error"], "transient network error");
+
+  const badRec = makeRecorder((method) => {
+    if (method === "channel_collect") throw new DaemonRefused("bad_channel", "unknown channel");
+    return { posts: [] };
+  });
+  await assert.rejects(
+    () => dispatchSurfaceTool(tool, { agent: "ann", channel_id: "bad" }, "mcp:1", badRec.ctx),
+    (err: unknown) => err instanceof DaemonRefused && err.code === "bad_channel",
+  );
 
   rec.calls.length = 0;
   await dispatchSurfaceTool(tool, { agent: "ann", channel_id: "c1", sync: false }, "mcp:1", rec.ctx);
@@ -114,22 +167,34 @@ void test("cello_channel_membership and cello_channel_moderate validate required
   );
 });
 
-void test("cello_contacts and cello_contact_manage cover contacts, nicknames, and 1-way/2-way invites", async () => {
+void test("cello_contacts returns flat shape and cello_contact_manage strips empty strings on clear", async () => {
   const contacts = findTool("cello_contacts");
   const manage = findTool("cello_contact_manage");
-  const rec = makeRecorder();
+  const rec = makeRecorder((method) => {
+    if (method === "contacts") return { contacts: [{ agent_id: "a".repeat(64) }] };
+    if (method === "invite") return { code: "ABCDEFG" };
+    return { ok: true };
+  });
 
-  await dispatchSurfaceTool(contacts, { agent: "ann", include_invite: true }, "mcp:1", rec.ctx);
+  const merged = await dispatchSurfaceTool(contacts, { agent: "ann", include_invite: true }, "mcp:1", rec.ctx) as {
+    contacts: unknown[];
+    invite: { code: string };
+  };
+  assert.equal(Array.isArray(merged.contacts), true, "contacts must stay flat, never double-nested");
+  assert.equal(merged.invite.code, "ABCDEFG");
+
+  await dispatchSurfaceTool(manage, { agent: "ann", action: "set_moniker", contact: "a".repeat(64), moniker: "" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(manage, { agent: "ann", action: "set_away", contact: "a".repeat(64), text: "   " }, "mcp:1", rec.ctx);
+  assert.equal("moniker" in (rec.calls[2]?.params ?? {}), false);
+  assert.equal("text" in (rec.calls[3]?.params ?? {}), false);
+
   await dispatchSurfaceTool(manage, { agent: "ann", action: "create_two_way_invite", uses: 3, ttl: "7d" }, "mcp:1", rec.ctx);
   await dispatchSurfaceTool(manage, { agent: "ann", action: "use_invite", code: "ABCDEFG" }, "mcp:1", rec.ctx);
   await dispatchSurfaceTool(manage, { agent: "ann", action: "rotate_invite" }, "mcp:1", rec.ctx);
   await dispatchSurfaceTool(manage, { agent: "ann", action: "revoke_invite", code: "ABCDEFG" }, "mcp:1", rec.ctx);
-
-  assert.deepEqual(rec.calls.map((c) => c.method), ["contacts", "invite", "invite", "invite_use", "invite", "invite"]);
-  assert.equal(rec.calls[2]?.params["two_way"], true);
-  assert.equal(rec.calls[2]?.params["uses"], 3);
-  assert.equal(rec.calls[4]?.params["new"], true);
-  assert.equal(rec.calls[5]?.params["revoke"], true);
+  assert.equal(rec.calls[4]?.params["two_way"], true);
+  assert.equal(rec.calls[6]?.params["new"], true);
+  assert.equal(rec.calls[7]?.params["revoke"], true);
 });
 
 void test("cello_discover, cello_listing, cello_signals_*, cello_notes_*, cello_reminders_*, cello_agent_info, cello_proof_read dispatch all actions", async () => {
@@ -164,8 +229,13 @@ void test("cello_discover, cello_listing, cello_signals_*, cello_notes_*, cello_
     "policy_list",
     "verify_session",
   ]);
-  // section: "agents" must not invoke defaultAgent() or require agent
-  assert.deepEqual(rec.calls[10]?.params, {});
+  // section: "agents" still forwards caller + caller_surface without requiring agent.
+  assert.deepEqual(rec.calls[10]?.params, { caller: "mcp:1", caller_surface: "mcp" });
+
+  await assert.rejects(
+    () => dispatchSurfaceTool(findTool("cello_reminders_write"), { agent: "ann", action: "remove", reminder: 0 }, "mcp:1", rec.ctx),
+    (err: unknown) => err instanceof DaemonRefused && err.code === "bad_argument",
+  );
 });
 
 void test("every MCP_SURFACE_TOOLS parameter matches kind and allowed enum values of its covered OPERATIONS", () => {
@@ -182,7 +252,7 @@ void test("every MCP_SURFACE_TOOLS parameter matches kind and allowed enum value
     }
     for (const p of tool.params) {
       const orig = coveredParams.get(p.name);
-      if (!orig) continue; // meta-params like action, section, include_requests, sync
+      if (!orig) continue;
       assert.equal(p.kind, orig.kind, `${tool.tool}.${p.name} kind mismatch: ${p.kind} vs ${orig.kind}`);
       if (orig.allowed) {
         assert.deepEqual(

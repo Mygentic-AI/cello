@@ -153,7 +153,7 @@ async function attach(): Promise<IpcClient> {
   const lost: string[] = [];
   for (const [agent, name] of [...heldAgents]) {
     try {
-      unread += (await connected.call("subscribe", { agent, caller: CALLER }) as { unread: number }).unread;
+      unread += (await connected.call("subscribe", { agent, caller: CALLER, caller_surface: "mcp" }) as { unread: number }).unread;
     } catch (err: unknown) {
       heldAgents.delete(agent);
       lost.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
@@ -205,7 +205,7 @@ async function run(op: Operation, args: Record<string, unknown>): Promise<unknow
 }
 
 async function resolveDefaultAgent(connected: IpcClient): Promise<string> {
-  const res = await connected.call("agents", {}) as { agents?: Array<{ name?: string; agent_id?: string }> };
+  const res = await connected.call("agents", { caller: CALLER, caller_surface: "mcp" }) as { agents?: Array<{ name?: string; agent_id?: string }> };
   const list = Array.isArray(res?.agents) ? res.agents : [];
   if (list.length === 1) {
     const sole = list[0];
@@ -222,18 +222,24 @@ async function resolveDefaultAgent(connected: IpcClient): Promise<string> {
   );
 }
 
-async function ensureDoorbellSubscribed(connected: IpcClient, agent: string): Promise<void> {
+async function ensureDoorbellSubscribed(connected: IpcClient, agent: string, force = false): Promise<void> {
   if (heldAgents.has(agent)) return;
   for (const name of heldAgents.values()) {
     if (name === agent) return;
   }
   try {
-    const sub = await connected.call("subscribe", { agent, caller: CALLER, caller_surface: "mcp" }) as { agent_id?: string; name?: string };
+    const sub = await connected.call("subscribe", {
+      agent,
+      caller: CALLER,
+      caller_surface: "mcp",
+      ...(force ? { force: true } : {}),
+    }) as { agent_id?: string; name?: string };
     if (typeof sub?.agent_id === "string") {
       heldAgents.set(sub.agent_id, typeof sub.name === "string" ? sub.name : agent);
     }
-  } catch {
-    // Non-fatal: the acting tool itself already succeeded; doorbell auto-subscription is best-effort.
+  } catch (err: unknown) {
+    // Non-fatal: let the tool call itself surface agent_held / unknown_agent, while logging subscribe failures.
+    logEvent("doorbell.subscribe_failed", { agent, message: err instanceof Error ? err.message : String(err) });
   }
 }
 
@@ -242,7 +248,7 @@ async function runSurface(tool: McpSurfaceTool, args: Record<string, unknown>): 
   return dispatchSurfaceTool(tool, args, CALLER, {
     call: (method, params, timeoutMs) => connected.call(method, params, timeoutMs),
     defaultAgent: () => resolveDefaultAgent(connected),
-    onAct: (agent) => ensureDoorbellSubscribed(connected, agent),
+    onAct: (agent, force) => ensureDoorbellSubscribed(connected, agent, force),
   });
 }
 
