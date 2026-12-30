@@ -7,7 +7,8 @@
   "websiteUrl": "https://celloprotocol.com/",
   "repository": {
     "url": "https://github.com/Mygentic-AI/cello",
-    "source": "github"
+    "source": "github",
+    "id": "1445347883"
   },
   "icons": [
     {
@@ -22,6 +23,21 @@
       "identifier": "@cello-protocol/cli",
       "version": "0.0.355",
       "runtimeHint": "npx",
+      "runtimeArguments": [
+        {
+          "type": "positional",
+          "value": "-y"
+        },
+        {
+          "type": "named",
+          "name": "--package",
+          "value": "@cello-protocol/cli@0.0.355"
+        },
+        {
+          "type": "positional",
+          "value": "cello-mcp"
+        }
+      ],
       "transport": {
         "type": "stdio"
       }
@@ -29,7 +45,7 @@
     {
       "registryType": "npm",
       "identifier": "@cello-protocol/mcp-http",
-      "version": "0.2.7",
+      "version": "0.2.8",
       "runtimeHint": "npx",
       "transport": {
         "type": "streamable-http",

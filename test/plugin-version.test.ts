@@ -48,11 +48,21 @@ test("server.json matches package.json version for MCP registry publishing", () 
   const pkgVersion = versionOf("../package.json");
   const server = JSON.parse(readFileSync(new URL("../server.json", import.meta.url), "utf8")) as {
     version: string;
-    packages?: Array<{ identifier: string; version: string }>;
+    packages?: Array<{
+      identifier: string;
+      version: string;
+      runtimeArguments?: Array<{ type: string; name?: string; value?: string }>;
+    }>;
   };
   assert.equal(server.version, pkgVersion);
   assert.equal(server.packages?.[0]?.identifier, "@cello-protocol/cli");
   assert.equal(server.packages?.[0]?.version, pkgVersion);
+  const rtArgs = server.packages?.[0]?.runtimeArguments ?? [];
+  assert.ok(rtArgs.some((a) => a.type === "positional" && a.value === "cello-mcp"), "server.json must launch cello-mcp binary, not cello CLI");
+  assert.ok(
+    rtArgs.some((a) => a.type === "named" && a.name === "--package" && a.value === `@cello-protocol/cli@${pkgVersion}`),
+    "server.json --package runtimeArgument must match package.json version",
+  );
 });
 
 test("findExpressionsInRunSteps catches inline, multiline, key-shaped, and commented expressions in run steps while ignoring env", () => {
