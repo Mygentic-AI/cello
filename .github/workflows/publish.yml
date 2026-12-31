@@ -255,3 +255,54 @@ jobs:
             cat "$RUNNER_TEMP/gh.err" >&2
             exit 1
           fi
+
+  # Isolated OIDC job: signs beta.json + beta.json.sig and uploads to gs://cello-releases-celloprotocol/.
+  release-manifest:
+    name: Publish signed release manifest (beta)
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+          run_install: false
+
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Sign beta.json manifest
+        env:
+          CELLO_RELEASE_KEY_HEX: ${{ secrets.CELLO_RELEASE_KEY_HEX }}
+        run: |
+          cli_version=$(node -p "require('./package.json').version")
+          mcp_http_version=$(npm view @cello-protocol/mcp-http version 2>/dev/null || true)
+          mkdir -p "$RUNNER_TEMP/manifest"
+          args=(--channel beta --cli-version "$cli_version" --out-dir "$RUNNER_TEMP/manifest")
+          if [ -n "$mcp_http_version" ]; then
+            args+=(--mcp-http-version "$mcp_http_version")
+          fi
+          node src/updater/sign-manifest.ts "${args[@]}"
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_RELEASES_WIF_PROVIDER }}
+          service_account: cello-releases-publisher@cello-infra.iam.gserviceaccount.com
+
+      - uses: google-github-actions/upload-cloud-storage@v2
+        with:
+          path: ${{ runner.temp }}/manifest
+          destination: cello-releases-celloprotocol
+          parent: false
+          headers: |-
+            cache-control: public, max-age=60
