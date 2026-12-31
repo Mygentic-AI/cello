@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DaemonRefused } from "../src/ipc/client.ts";
-import { OPERATIONS } from "../src/ipc/operations.ts";
+import { OPERATIONS, hasTool } from "../src/ipc/operations.ts";
 import { MCP_SURFACE_TOOLS, dispatchSurfaceTool, legacyToolMigrationHint, surfaceInputSchema, type McpSurfaceContext, type McpSurfaceTool } from "../src/mcp-tools.ts";
 
 function findTool(name: string): McpSurfaceTool {
@@ -265,13 +265,108 @@ void test("every MCP_SURFACE_TOOLS parameter matches kind and allowed enum value
   }
 });
 
-void test("legacyToolMigrationHint maps removed 0.0.354 tool names to their consolidated 28-tool replacement", () => {
+void test("MCP_SURFACE_TOOLS achieves 100% coverage of every MCP-eligible daemon operation", () => {
+  const eligible = OPERATIONS.filter(hasTool).map((op) => op.method);
+  const covered = new Set(MCP_SURFACE_TOOLS.flatMap((t) => t.covers));
+  const missing = eligible.filter((method) => !covered.has(method));
+  assert.deepEqual(missing, [], `MCP_SURFACE_TOOLS is missing operations: ${missing.join(", ")}`);
+  assert.equal(eligible.length, 95);
+  assert.equal(MCP_SURFACE_TOOLS.length, 34);
+});
+
+void test("full-parity tools dispatch all 22 newly covered operations cleanly with proper agent scoping and timeouts", async () => {
+  const rec = makeRecorder();
+
+  // cello_wait computes timeoutMs from timeout_seconds
+  await dispatchSurfaceTool(findTool("cello_wait"), { agent: "ann", timeout_seconds: 45 }, "mcp:1", rec.ctx);
+  assert.equal(rec.calls[0]?.method, "wait");
+  assert.equal(rec.calls[0]?.timeoutMs, 55_000);
+
+  // cello_agent_attendance handles use/stop without double-calling onAct, and strips force on stop
+  rec.acted.length = 0;
+  await dispatchSurfaceTool(findTool("cello_agent_attendance"), { agent: "ann", action: "use", force: true }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_agent_attendance"), { agent: "ann", action: "stop", force: true }, "mcp:1", rec.ctx);
+  assert.equal(rec.acted.length, 0);
+  assert.equal(rec.calls[1]?.method, "use_agent");
+  assert.equal(rec.calls[1]?.params["force"], true);
+  assert.equal(rec.calls[2]?.method, "stop_using_agent");
+  assert.equal("force" in (rec.calls[2]?.params ?? {}), false);
+
+  // cello_contact_manage set_tier
+  await dispatchSurfaceTool(findTool("cello_contact_manage"), { agent: "ann", action: "set_tier", contact: "a".repeat(64), tier: "blocked" }, "mcp:1", rec.ctx);
+  assert.equal(rec.calls[3]?.method, "contact_set_tier");
+  assert.equal(rec.calls[3]?.params["tier"], "blocked");
+
+  // cello_agent_info daemon_status (agentless) and notifiers (scoped)
+  await dispatchSurfaceTool(findTool("cello_agent_info"), { section: "daemon_status" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_agent_info"), { agent: "ann", section: "notifiers" }, "mcp:1", rec.ctx);
+  assert.equal(rec.calls[4]?.method, "status");
+  assert.equal("agent" in (rec.calls[4]?.params ?? {}), false);
+  assert.equal(rec.calls[5]?.method, "notifier_list");
+  assert.equal(rec.calls[5]?.params["agent"], "ann");
+
+  // cello_agent_manage create (agentless), rename, moniker
+  await dispatchSurfaceTool(findTool("cello_agent_manage"), { action: "create", name: "nova" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_agent_manage"), { agent: "nova", action: "rename", name: "nova2" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_agent_manage"), { agent: "nova2", action: "moniker", moniker: "Nova" }, "mcp:1", rec.ctx);
+  assert.equal(rec.calls[6]?.method, "create_agent");
+  assert.equal("agent" in (rec.calls[6]?.params ?? {}), false);
+  assert.equal(rec.calls[7]?.method, "rename_agent");
+  assert.equal(rec.calls[8]?.method, "moniker");
+
+  // cello_guard_manage all 6 actions
+  await dispatchSurfaceTool(findTool("cello_guard_manage"), { agent: "ann", action: "policy_propose", scope: "default", type: "conduct", text: "be concise" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_guard_manage"), { agent: "ann", action: "config_set", key: "outbound_pii", value: "strict" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_guard_manage"), { agent: "ann", action: "settings_set", name: "bounds.unknown.not_accepting", value: "true" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_guard_manage"), { agent: "ann", action: "signal_rule_set", direction: "inbound", scope: "tier", target: "unknown", min_count: 1 }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_guard_manage"), { agent: "ann", action: "signal_rule_clear", direction: "inbound", scope: "tier", target: "unknown" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_guard_manage"), { agent: "ann", action: "issuer_untrust", hash: "deadbeef1234" }, "mcp:1", rec.ctx);
+  assert.deepEqual(rec.calls.slice(9, 15).map((c) => c.method), [
+    "policy_propose",
+    "config_set",
+    "settings_set",
+    "signal_rule_set",
+    "signal_rule_clear",
+    "issuer_untrust",
+  ]);
+
+  // cello_notifier_manage add, test, remove
+  await dispatchSurfaceTool(findTool("cello_notifier_manage"), { agent: "ann", action: "add", type: "telegram", bot_token: "123:abc" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_notifier_manage"), { agent: "ann", action: "test", name: "telegram" }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_notifier_manage"), { agent: "ann", action: "remove", name: "telegram" }, "mcp:1", rec.ctx);
+  assert.deepEqual(rec.calls.slice(15, 18).map((c) => c.method), ["notifier_add", "notifier_test", "notifier_remove"]);
+
+  // cello_proof_read export_seal, verify_seal (agentless), verify_transcript (agentless), and cello_proof_export
+  await dispatchSurfaceTool(findTool("cello_proof_read"), { agent: "ann", action: "export_seal", seal_id: "b".repeat(64) }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_proof_read"), { action: "verify_seal", json: "{}", seal_key: "c".repeat(64) }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_proof_read"), { action: "verify_transcript", json: "{}", seal_key: "c".repeat(64) }, "mcp:1", rec.ctx);
+  await dispatchSurfaceTool(findTool("cello_proof_export"), { agent: "ann", session_id: "d".repeat(32), inline: true, all: true }, "mcp:1", rec.ctx);
+  assert.deepEqual(rec.calls.slice(18, 22).map((c) => c.method), [
+    "export_seal",
+    "verify_seal",
+    "verify_transcript",
+    "export_transcript",
+  ]);
+  assert.equal("agent" in (rec.calls[19]?.params ?? {}), false);
+  assert.equal("agent" in (rec.calls[20]?.params ?? {}), false);
+});
+
+void test("legacyToolMigrationHint maps removed 0.0.354 tool names to their consolidated 34-tool replacement", () => {
   assert.match(legacyToolMigrationHint("cello_contact_add") ?? "", /cello_contact_manage/);
+  assert.match(legacyToolMigrationHint("cello_contact_set_tier") ?? "", /cello_contact_manage/);
   assert.match(legacyToolMigrationHint("cello_channel_create") ?? "", /cello_channel_membership/);
   assert.match(legacyToolMigrationHint("cello_note_set") ?? "", /cello_notes_write/);
   assert.match(legacyToolMigrationHint("cello_discover_agents") ?? "", /cello_discover/);
+  assert.match(legacyToolMigrationHint("cello_use_agent") ?? "", /cello_agent_attendance/);
+  assert.match(legacyToolMigrationHint("cello_policy_propose") ?? "", /cello_guard_manage/);
+  assert.match(legacyToolMigrationHint("cello_notifier_add") ?? "", /cello_notifier_manage/);
+  assert.match(legacyToolMigrationHint("cello_export_transcript") ?? "", /cello_proof_export/);
+  assert.match(legacyToolMigrationHint("cello_verify_seal") ?? "", /cello_proof_read/);
+  assert.match(legacyToolMigrationHint("cello_status") ?? "", /cello_agent_info/);
+  assert.match(legacyToolMigrationHint("cello_create_agent") ?? "", /cello_agent_manage/);
   // Unchanged core tools and unknown names return undefined.
   assert.equal(legacyToolMigrationHint("cello_send"), undefined);
+  assert.equal(legacyToolMigrationHint("cello_wait"), undefined);
   assert.equal(legacyToolMigrationHint("cello_channel_post"), undefined);
   assert.equal(legacyToolMigrationHint("totally_unknown_tool"), undefined);
 });

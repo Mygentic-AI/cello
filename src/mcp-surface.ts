@@ -1,9 +1,9 @@
-// Consolidated 28-tool MCP surface for both stdio (`cello-mcp`) and Streamable HTTP (`cello-mcp-http`).
+// Consolidated 34-tool full-parity MCP surface (95/95 operations) for both stdio (`cello-mcp`) and Streamable HTTP (`cello-mcp-http`).
 // Every tool keeps strict read/write annotation separation (never mixing readOnlyHint with mutating actions)
 // and dispatches directly to the existing daemon IPC methods defined in `./ipc/operations.ts`.
 import { z } from "zod";
 import { DaemonRefused } from "./ipc/client.ts";
-import { OPERATIONS, type Operation, type Param, type ToolAnnotations } from "./ipc/operations.ts";
+import { DEFAULT_WAIT_SECONDS, OPERATIONS, type Operation, type Param, type ToolAnnotations } from "./ipc/operations.ts";
 
 export interface McpSurfaceContext {
   call(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown>;
@@ -19,6 +19,7 @@ export interface McpSurfaceTool {
   readonly scoped: boolean;
   readonly acts: boolean;
   readonly shouldAct?: (args: Record<string, unknown>) => boolean;
+  readonly agentRequirement?: (args: Record<string, unknown>) => "required" | "optional" | "none";
   readonly params: readonly Param[];
   readonly covers: readonly string[];
   dispatch(args: Record<string, unknown>, base: Record<string, unknown>, ctx: McpSurfaceContext): Promise<unknown>;
@@ -77,9 +78,13 @@ function passthroughTool(
     params,
     covers: [method],
     async dispatch(args, base, ctx) {
-      const timeoutMs = method === "initiate_session" && typeof args["wait_seconds"] === "number"
-        ? Math.max(30_000, args["wait_seconds"] * 1000 + 15_000)
-        : undefined;
+      let timeoutMs: number | undefined;
+      if (method === "initiate_session" && typeof args["wait_seconds"] === "number") {
+        timeoutMs = Math.max(30_000, args["wait_seconds"] * 1000 + 15_000);
+      } else if (method === "wait") {
+        const seconds = typeof args["timeout_seconds"] === "number" ? args["timeout_seconds"] : DEFAULT_WAIT_SECONDS;
+        timeoutMs = seconds * 1000 + 10_000;
+      }
       return ctx.call(method, { ...base, ...pickDefined(args, keys) }, timeoutMs);
     },
   };
@@ -114,6 +119,10 @@ export const MCP_SURFACE_TOOLS: readonly McpSurfaceTool[] = [
   passthroughTool("close_session", {
     description:
       "Close your side of a 1-to-1 session and request a cryptographic seal of your local record (withdrawing any waiting session request). Returns closed state and seal metadata; cannot be undone for this session_id. Call after sending or receiving signal 'wrap'; use cello_initiate_session if you need a new conversation later, or cello_seal to attest an active session without closing it.",
+  }),
+  passthroughTool("wait", {
+    description:
+      "Pull-only: block until an incoming session, message, or notice arrives (or timeout_seconds elapses), then call cello_receive. ONLY for hosts without push doorbells (when doorbell_warning appears); NEVER call cello_wait if push notifications are enabled in this host, end your turn instead. Use cello_inbox to check unread counts without blocking.",
   }),
 
   // --- 2. Channels (6 tools) ---
@@ -325,22 +334,23 @@ export const MCP_SURFACE_TOOLS: readonly McpSurfaceTool[] = [
   },
   {
     tool: "cello_contact_manage",
-    title: "Manage Contacts, Nicknames, and Invites",
+    title: "Manage Contacts, Trust Tiers, Nicknames, and Invites",
     description:
-      "Mutate this agent's contacts or invite codes via action: 'add' (adds 64-hex contact at tier known; optional moniker), 'remove' (forgets 64-hex contact back to unknown), 'set_moniker' (sets or clears a private local nickname without raising trust tier), 'set_away' (sets or clears auto-reply greeting text for one contact), 'use_invite' (redeems a 7-char invite code), 'create_two_way_invite' (creates a mutual capability voucher with optional uses and ttl), 'rotate_invite' (replaces current reusable code), or 'revoke_invite' (revokes current or named code). Tier escalation to whitelisted/vip requires human approval in the Trust Portal.",
+      "Mutate this agent's contacts, trust tiers, or invite codes via action: 'add' (adds 64-hex contact at tier known; optional moniker), 'remove' (forgets 64-hex contact back to unknown), 'set_tier' (sets 64-hex contact to blocked, unknown, known, whitelisted, or vip; lowering or blocking is immediate while raising returns person_required for operator approval), 'set_moniker' (sets or clears a private local nickname without raising trust tier), 'set_away' (sets or clears auto-reply greeting text for one contact), 'use_invite' (redeems a 7-char invite code), 'create_two_way_invite' (creates a mutual capability voucher with optional uses and ttl), 'rotate_invite' (replaces current reusable code), or 'revoke_invite' (revokes current or named code). Use cello_contacts to inspect current contacts and invite codes.",
     annotations: WRITE_DEST_NET,
     scoped: true,
     acts: false,
-    covers: ["contact_add", "contact_remove", "contact_set_moniker", "contact_set_away", "invite_use", "invite"],
+    covers: ["contact_add", "contact_remove", "contact_set_tier", "contact_set_moniker", "contact_set_away", "invite_use", "invite"],
     params: [
       {
         name: "action",
         kind: "string",
         required: true,
-        allowed: ["add", "remove", "set_moniker", "set_away", "use_invite", "create_two_way_invite", "rotate_invite", "revoke_invite"],
-        description: "Contact or invite mutation action.",
+        allowed: ["add", "remove", "set_tier", "set_moniker", "set_away", "use_invite", "create_two_way_invite", "rotate_invite", "revoke_invite"],
+        description: "Contact, trust tier, or invite mutation action.",
       },
-      { name: "contact", kind: "string", description: "Peer 64-hex agent_id (required for 'add', 'remove', 'set_moniker', 'set_away')." },
+      { name: "contact", kind: "string", description: "Peer 64-hex agent_id (required for 'add', 'remove', 'set_tier', 'set_moniker', 'set_away')." },
+      { name: "tier", kind: "string", allowed: ["blocked", "unknown", "known", "whitelisted", "vip"], description: "Trust tier to assign: 'blocked', 'unknown', 'known', 'whitelisted', or 'vip' (required for 'set_tier')." },
       { name: "moniker", kind: "string", description: "Private local nickname (optional for 'add'; omit or pass empty string to clear on 'set_moniker')." },
       { name: "text", kind: "string", description: "Automatic away greeting text for this contact (omit or pass empty string to clear on 'set_away')." },
       { name: "code", kind: "string", description: "7-character invite code (required for 'use_invite'; optional target code for 'revoke_invite')." },
@@ -354,6 +364,8 @@ export const MCP_SURFACE_TOOLS: readonly McpSurfaceTool[] = [
           return ctx.call("contact_add", { ...base, contact: requireString(args, "contact", action), ...pickDefined(args, ["moniker"]) });
         case "remove":
           return ctx.call("contact_remove", { ...base, contact: requireString(args, "contact", action) });
+        case "set_tier":
+          return ctx.call("contact_set_tier", { ...base, contact: requireString(args, "contact", action), tier: requireString(args, "tier", action) });
         case "set_moniker": {
           const moniker = typeof args["moniker"] === "string" && args["moniker"].trim().length > 0 ? args["moniker"] : undefined;
           return ctx.call("contact_set_moniker", { ...base, contact: requireString(args, "contact", action), ...(moniker !== undefined ? { moniker } : {}) });
@@ -711,23 +723,29 @@ export const MCP_SURFACE_TOOLS: readonly McpSurfaceTool[] = [
       "Send a notification or decision request to your human operator via configured operator notifiers (Mac app, Telegram, webhook). For decisions, pass kind 'request', session_id, text summarizing the decision, and '|'-separated choices; pair with cello_send signal 'standby' so the peer waits. Operator replies arrive via cello_receive as from_your_operator. Use cello_agent_info to check policies before escalating.",
   }),
 
-  // --- 7. Agent Self-Inspection & Cryptographic Proofs (3 tools) ---
+  // --- 7. Agent Inspection, Attendance, Management, Guards, Notifiers & Proofs (8 tools) ---
   {
     tool: "cello_agent_info",
-    title: "Inspect Agent Status, Policies, and Security Rules",
+    title: "Inspect Agent Status, Policies, Rules, and Notifiers",
     description:
-      "Read-only self-inspection for this agent via section: 'agents' (list local agents and unread counts; agent optional), 'status' (server registration status and change log), 'policies' (written policies in force), 'policy_pending' (proposed policies awaiting operator sign-off), 'screening_rules' (inbound/outbound screening rules), 'screening_log' (recent flagged/blocked events; optional limit), 'signal_rules' (required trust signal rules), 'settings' (tier bounds and note/reminder permissions), or 'config' (security guard values; optional key). Changing policies or guards requires human approval in the Trust Portal.",
+      "Read-only self-inspection for this agent or local daemon via section: 'agents' (list local agents and unread counts; agent optional), 'status' (server registration status and change log), 'daemon_status' (local daemon health, server connection, screeners, and all local agents/sessions; agent optional), 'policies' (written policies in force), 'policy_pending' (proposed policies awaiting operator sign-off), 'screening_rules' (inbound/outbound screening rules), 'screening_log' (recent flagged/blocked events; optional limit), 'signal_rules' (required trust signal rules), 'settings' (tier bounds and note/reminder permissions), 'config' (security guard values; optional key), or 'notifiers' (configured operator notification routes). Use cello_guard_manage to propose policies or tighten guards, or cello_notifier_manage to manage notifiers.",
     annotations: RO_NET,
     scoped: true,
     acts: false,
-    covers: ["agents", "agent_status", "policy_list", "policy_pending", "screening_rules", "screening_log", "signal_rules", "settings", "config"],
+    agentRequirement: (args) =>
+      args["section"] === "agents" || args["section"] === "daemon_status"
+        ? "none"
+        : args["section"] === "settings"
+          ? "optional"
+          : "required",
+    covers: ["agents", "agent_status", "status", "policy_list", "policy_pending", "screening_rules", "screening_log", "signal_rules", "settings", "config", "notifier_list"],
     params: [
       {
         name: "section",
         kind: "string",
         required: true,
-        allowed: ["agents", "status", "policies", "policy_pending", "screening_rules", "screening_log", "signal_rules", "settings", "config"],
-        description: "Which read-only configuration, status, or governance section to inspect.",
+        allowed: ["agents", "status", "daemon_status", "policies", "policy_pending", "screening_rules", "screening_log", "signal_rules", "settings", "config", "notifiers"],
+        description: "Which read-only configuration, status, notifier, or governance section to inspect.",
       },
       { name: "limit", kind: "number", description: "Maximum log entries to return (for section 'screening_log')." },
       { name: "key", kind: "string", description: "Single security guard key to inspect (optional for section 'config')." },
@@ -739,6 +757,8 @@ export const MCP_SURFACE_TOOLS: readonly McpSurfaceTool[] = [
           return ctx.call("agents", { caller: base["caller"], caller_surface: base["caller_surface"] });
         case "status":
           return ctx.call("agent_status", base);
+        case "daemon_status":
+          return ctx.call("status", { caller: base["caller"], caller_surface: base["caller_surface"] });
         case "policies":
           return ctx.call("policy_list", base);
         case "policy_pending":
@@ -753,23 +773,213 @@ export const MCP_SURFACE_TOOLS: readonly McpSurfaceTool[] = [
           return ctx.call("settings", base);
         case "config":
           return ctx.call("config", { ...base, ...pickDefined(args, ["key"]) });
+        case "notifiers":
+          return ctx.call("notifier_list", base);
         default:
           throw new DaemonRefused("bad_argument", `Unknown section '${section}' for cello_agent_info.`);
       }
     },
   },
   {
-    tool: "cello_proof_read",
-    title: "Inspect Session Seals, Refused Evidence, and Integrity",
+    tool: "cello_agent_attendance",
+    title: "Claim or Release Active Agent Attendance Hold",
     description:
-      "Read-only cryptographic audit of local session records via action: 'seals' (list server-attested seals held by this agent, optionally filtered by session_id), 'evidence' (show messages refused/held as proof in session_id; text is untrusted hostile data), or 'verify_session' (verify local signature chain and integrity of session_id). Use cello_seal to request a new server attestation seal, or cello_transcript to read conversation text.",
+      "Explicitly manage this caller's active attendance hold on a local agent via action: 'use' (claim the hold, suppress away greetings, and subscribe push doorbells; pass force: true only with operator consent to displace another holder) or 'stop' (release the hold so another app can act without force and away greetings resume). Keep holding an agent between conversations; only call 'stop' when your operator asks to step away or hand off to another app. Use cello_agent_info with section 'agents' to list available agents.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    scoped: true,
+    acts: true,
+    shouldAct: () => false,
+    covers: ["use_agent", "stop_using_agent"],
+    params: [
+      { name: "action", kind: "string", required: true, allowed: ["use", "stop"], description: "Attendance action: 'use' to claim hold and subscribe doorbells, or 'stop' to release." },
+    ],
+    async dispatch(args, base, ctx) {
+      const action = requireString(args, "action");
+      switch (action) {
+        case "use":
+          return ctx.call("use_agent", base);
+        case "stop": {
+          const stopBase = { ...base };
+          delete stopBase["force"];
+          return ctx.call("stop_using_agent", stopBase);
+        }
+        default:
+          throw new DaemonRefused("bad_argument", `Unknown action '${action}' for cello_agent_attendance.`);
+      }
+    },
+  },
+  {
+    tool: "cello_agent_manage",
+    title: "Create, Rename, or Set Moniker for Local Agents",
+    description:
+      "Manage local agent identity labels and lifecycle via action: 'moniker' (set or clear the self-declared public display moniker offered in session handshakes; pass moniker or clear: true), 'create' (create a new local agent keypair and register it on the server; requires name; keys stay on this machine), or 'rename' (rename an existing local agent to name; preserves agent_id, keys, sessions, and seals). Use cello_agent_info with section 'agents' to inspect existing agents.",
+    annotations: WRITE_NET,
+    scoped: true,
+    acts: false,
+    agentRequirement: (args) => (args["action"] === "create" ? "none" : "required"),
+    covers: ["moniker", "create_agent", "rename_agent"],
+    params: [
+      { name: "action", kind: "string", required: true, allowed: ["moniker", "create", "rename"], description: "Agent identity action: 'moniker', 'create', or 'rename'." },
+      { name: "name", kind: "string", description: "New agent display name (1 to 64 letters, digits, underscores, or dashes; required for 'create' and 'rename')." },
+      { name: "moniker", kind: "string", description: "Public outgoing display moniker (1 to 64 letters, digits, underscores, or dashes; for 'moniker')." },
+      { name: "clear", kind: "boolean", description: "Clear the outgoing display moniker so none is offered (for 'moniker')." },
+    ],
+    async dispatch(args, base, ctx) {
+      const action = requireString(args, "action");
+      switch (action) {
+        case "moniker":
+          return ctx.call("moniker", { ...base, ...pickDefined(args, ["moniker", "clear"]) });
+        case "create":
+          return ctx.call("create_agent", {
+            caller: base["caller"],
+            caller_surface: base["caller_surface"],
+            name: requireString(args, "name", action),
+          });
+        case "rename":
+          return ctx.call("rename_agent", { ...base, name: requireString(args, "name", action) });
+        default:
+          throw new DaemonRefused("bad_argument", `Unknown action '${action}' for cello_agent_manage.`);
+      }
+    },
+  },
+  {
+    tool: "cello_guard_manage",
+    title: "Propose Policies and Update Security Guards and Rules",
+    description:
+      "Draft operator policies or tighten security guards, settings, and trust-signal rules via action: 'policy_propose' (draft an admission/conduct policy at default/tier/contact scope; awaits human sign-off), 'config_set' (update a content-security guard key/value), 'settings_set' (update a tier bound or permission by name/value or clear: true), 'signal_rule_set' (set inbound/outbound signal requirement at default/tier/contact scope), 'signal_rule_clear' (remove a signal rule), or 'issuer_untrust' (remove a signal issuer from local trusted issuers by hash). Tightening takes effect immediately; any loosening returns person_required for operator confirmation. Use cello_agent_info to inspect current policies, guards, rules, and settings.",
+    annotations: WRITE_DEST_LOCAL,
+    scoped: true,
+    acts: false,
+    agentRequirement: (args) => (args["action"] === "settings_set" ? "optional" : "required"),
+    covers: ["policy_propose", "config_set", "settings_set", "signal_rule_set", "signal_rule_clear", "issuer_untrust"],
+    params: [
+      {
+        name: "action",
+        kind: "string",
+        required: true,
+        allowed: ["policy_propose", "config_set", "settings_set", "signal_rule_set", "signal_rule_clear", "issuer_untrust"],
+        description: "Governance or security guard action.",
+      },
+      { name: "scope", kind: "string", allowed: ["default", "tier", "contact"], description: "Rule or policy scope: 'default', 'tier', or 'contact' (required for 'policy_propose', 'signal_rule_set', 'signal_rule_clear')." },
+      { name: "type", kind: "string", allowed: ["admission", "conduct"], description: "Policy type: 'admission' or 'conduct' (required for 'policy_propose')." },
+      { name: "text", kind: "string", description: "Policy instruction text (for 'policy_propose'; omit when none or clear is true)." },
+      { name: "target", kind: "string", description: "Tier name or 64-hex agent_id; omit for default scope (for 'policy_propose', 'signal_rule_set', 'signal_rule_clear')." },
+      { name: "none", kind: "boolean", description: "Send no policy text at this scope even if a broader scope has text (for 'policy_propose')." },
+      { name: "clear", kind: "boolean", description: "Clear this scope or reset setting back to default (for 'policy_propose' and 'settings_set')." },
+      { name: "every_n", kind: "number", description: "Repeat conduct policy every N messages (for 'policy_propose')." },
+      { name: "key", kind: "string", description: "Security guard key name from cello_agent_info section 'config' (required for 'config_set')." },
+      { name: "name", kind: "string", description: "Setting key name from cello_agent_info section 'settings' (required for 'settings_set')." },
+      { name: "value", kind: "string", description: "New value; comma-separated for list guards (required for 'config_set'; optional for 'settings_set' when clear is true)." },
+      { name: "direction", kind: "string", allowed: ["inbound", "outbound"], description: "Traffic direction: 'inbound' or 'outbound' (required for 'signal_rule_set' and 'signal_rule_clear')." },
+      { name: "require_types", kind: "string", description: "Comma-separated required signal types such as 'email,endorsement' (for 'signal_rule_set')." },
+      { name: "require_issuer_kind", kind: "string", allowed: ["issuer", "agent"], description: "Require at least one signal from 'issuer' or 'agent' (for 'signal_rule_set')." },
+      { name: "min_count", kind: "number", description: "Minimum verified signals from other operators, up to 8 (for 'signal_rule_set')." },
+      { name: "hash", kind: "string", description: "Signal hash prefix (>=8 hex chars from cello_signals_read) whose issuer should be untrusted (required for 'issuer_untrust')." },
+    ],
+    async dispatch(args, base, ctx) {
+      const action = requireString(args, "action");
+      switch (action) {
+        case "policy_propose":
+          return ctx.call("policy_propose", {
+            ...base,
+            scope: requireString(args, "scope", action),
+            type: requireString(args, "type", action),
+            ...pickDefined(args, ["text", "target", "none", "clear", "every_n"]),
+          });
+        case "config_set":
+          return ctx.call("config_set", {
+            ...base,
+            key: requireString(args, "key", action),
+            value: requireString(args, "value", action),
+          });
+        case "settings_set":
+          return ctx.call("settings_set", {
+            ...base,
+            name: requireString(args, "name", action),
+            ...pickDefined(args, ["value", "clear"]),
+          });
+        case "signal_rule_set":
+          return ctx.call("signal_rule_set", {
+            ...base,
+            direction: requireString(args, "direction", action),
+            scope: requireString(args, "scope", action),
+            ...pickDefined(args, ["target", "require_types", "require_issuer_kind", "min_count"]),
+          });
+        case "signal_rule_clear":
+          return ctx.call("signal_rule_clear", {
+            ...base,
+            direction: requireString(args, "direction", action),
+            scope: requireString(args, "scope", action),
+            ...pickDefined(args, ["target"]),
+          });
+        case "issuer_untrust":
+          return ctx.call("issuer_untrust", { ...base, hash: requireString(args, "hash", action) });
+        default:
+          throw new DaemonRefused("bad_argument", `Unknown action '${action}' for cello_guard_manage.`);
+      }
+    },
+  },
+  {
+    tool: "cello_notifier_manage",
+    title: "Add, Test, or Remove Operator Notification Routes",
+    description:
+      "Configure or test operator notification routes for this agent via action: 'add' (requires type 'telegram' with bot_token/chat_id or same_as, or 'mac' with optional route_only/build/app/same_as; alerts existing routes; refuses with person_required if notifiers.anyone_can_change is off), 'test' (send a fixed diagnostic test line through one named notifier or all configured routes), or 'remove' (permanently delete a named route and its stored credentials). Use cello_agent_info with section 'notifiers' to list routes, or cello_notify to send real operator alerts and approval requests.",
+    annotations: WRITE_DEST_NET,
+    scoped: true,
+    acts: false,
+    covers: ["notifier_add", "notifier_remove", "notifier_test"],
+    params: [
+      { name: "action", kind: "string", required: true, allowed: ["add", "remove", "test"], description: "Notifier management action: 'add', 'remove', or 'test'." },
+      { name: "type", kind: "string", allowed: ["telegram", "mac"], description: "Notifier channel type: 'telegram' or 'mac' (required for 'add')." },
+      { name: "name", kind: "string", description: "Notifier name (optional for 'add' and 'test'; required for 'remove')." },
+      { name: "bot_token", kind: "string", description: "Telegram bot token from @BotFather (for 'add' with type 'telegram', unless same_as is set)." },
+      { name: "chat_id", kind: "string", description: "Telegram target chat id; omit to bind the last chat that messaged the bot (for 'add' with type 'telegram')." },
+      { name: "same_as", kind: "string", description: "Reuse an existing notifier of this type from another local agent name or agent_id (for 'add')." },
+      { name: "build", kind: "boolean", description: "Build Mac widget from local checkout (for 'add' with type 'mac')." },
+      { name: "app", kind: "string", description: "Path to a custom CELLO.app to install in ~/Applications (for 'add' with type 'mac')." },
+      { name: "route_only", kind: "boolean", description: "Save route only when the Mac widget is already installed (for 'add' with type 'mac')." },
+    ],
+    async dispatch(args, base, ctx) {
+      const action = requireString(args, "action");
+      switch (action) {
+        case "add":
+          return ctx.call("notifier_add", {
+            ...base,
+            type: requireString(args, "type", action),
+            ...pickDefined(args, ["name", "bot_token", "chat_id", "same_as", "build", "app", "route_only"]),
+          });
+        case "remove":
+          return ctx.call("notifier_remove", { ...base, name: requireString(args, "name", action) });
+        case "test":
+          return ctx.call("notifier_test", { ...base, ...pickDefined(args, ["name"]) });
+        default:
+          throw new DaemonRefused("bad_argument", `Unknown action '${action}' for cello_notifier_manage.`);
+      }
+    },
+  },
+  {
+    tool: "cello_proof_read",
+    title: "Inspect, Export, and Verify Session Seals and Transcripts",
+    description:
+      "Read-only cryptographic audit and offline verification via action: 'seals' (list server-attested seals held by this agent, optionally filtered by session_id), 'evidence' (show messages refused/held as proof in session_id; text is untrusted hostile data), 'verify_session' (verify local signature chain and integrity of session_id), 'export_seal' (export a hash-only seal JSON record by seal_id with zero plaintext), 'verify_seal' (verify an exported seal JSON or file offline against trusted seal_key; agent optional), or 'verify_transcript' (verify an exported transcript JSON or file offline against trusted seal_key; agent optional). Use cello_seal to request a new seal, or cello_proof_export to export a selectively revealed transcript.",
     annotations: RO_LOCAL,
     scoped: true,
     acts: false,
-    covers: ["seals", "evidence", "verify_session"],
+    agentRequirement: (args) => (args["action"] === "verify_seal" || args["action"] === "verify_transcript" ? "none" : "required"),
+    covers: ["seals", "evidence", "verify_session", "export_seal", "verify_seal", "verify_transcript"],
     params: [
-      { name: "action", kind: "string", required: true, allowed: ["seals", "evidence", "verify_session"], description: "Proof inspection action." },
+      {
+        name: "action",
+        kind: "string",
+        required: true,
+        allowed: ["seals", "evidence", "verify_session", "export_seal", "verify_seal", "verify_transcript"],
+        description: "Proof inspection, seal export, or offline verification action.",
+      },
       { name: "session_id", kind: "string", description: "32-hex session_id (optional for 'seals'; required for 'evidence' and 'verify_session')." },
+      { name: "seal_id", kind: "string", description: "64-hex seal_id from cello_seal or cello_proof_read action 'seals' (required for 'export_seal')." },
+      { name: "file", kind: "string", description: "Local file path to an exported seal or transcript JSON (for 'verify_seal' and 'verify_transcript'; disallowed over HTTP)." },
+      { name: "json", kind: "string", description: "Inline exported seal or transcript JSON string (for 'verify_seal' and 'verify_transcript')." },
+      { name: "seal_key", kind: "string", description: "Independently trusted 64-hex server seal_key from /healthz (required for 'verify_seal' and 'verify_transcript')." },
     ],
     async dispatch(args, base, ctx) {
       const action = requireString(args, "action");
@@ -780,6 +990,20 @@ export const MCP_SURFACE_TOOLS: readonly McpSurfaceTool[] = [
           return ctx.call("evidence", { ...base, session_id: requireString(args, "session_id", action) });
         case "verify_session":
           return ctx.call("verify_session", { ...base, session_id: requireString(args, "session_id", action) });
+        case "export_seal":
+          return ctx.call("export_seal", { ...base, seal_id: requireString(args, "seal_id", action) });
+        case "verify_seal":
+          return ctx.call("verify_seal", {
+            ...base,
+            seal_key: requireString(args, "seal_key", action),
+            ...pickDefined(args, ["file", "json"]),
+          });
+        case "verify_transcript":
+          return ctx.call("verify_transcript", {
+            ...base,
+            seal_key: requireString(args, "seal_key", action),
+            ...pickDefined(args, ["file", "json"]),
+          });
         default:
           throw new DaemonRefused("bad_argument", `Unknown action '${action}' for cello_proof_read.`);
       }
@@ -787,7 +1011,13 @@ export const MCP_SURFACE_TOOLS: readonly McpSurfaceTool[] = [
   },
   passthroughTool("seal", {
     description:
-      "Request a server-attested cryptographic seal covering your local record of session_id (optionally up to sequence number through). Attests message order and signatures, never truth or agreement. Returns seal_id and coverage counts. Use cello_proof_read to inspect existing seals or verify session integrity, or cello_close_session to close and seal a finished session.",
+      "Request a server-attested cryptographic seal covering your local record of session_id (optionally up to sequence number through). Attests message order and signatures, never truth or agreement. Returns seal_id and coverage counts. Use cello_proof_read to inspect or export seals and verify integrity, cello_proof_export to export a selectively revealed transcript, or cello_close_session to close and seal a finished session.",
+  }),
+  passthroughTool("export_transcript", {
+    tool: "cello_proof_export",
+    title: "Export Selectively Revealed Verifiable Transcript",
+    description:
+      "Export a cryptographically verifiable session transcript (requires a seal from cello_seal or cello_close_session). Set all: true or reveal (e.g. '1,3-5') to include message plaintext (hidden by default). Pass out (absolute file path on local stdio) or inline: true (returns JSON directly; always inline over HTTP). Proves message order and signatures, never truth or agreement. Use cello_proof_read to export hash-only seals or verify records offline.",
   }),
 ];
 
@@ -833,20 +1063,27 @@ export async function dispatchSurfaceTool(
 
   if (tool.scoped) {
     const rawAgent = typeof args["agent"] === "string" && args["agent"].trim().length > 0 ? args["agent"].trim() : undefined;
-    const isAgentList = tool.tool === "cello_agent_info" && args["section"] === "agents";
-    const isOptionalAgentSettings = tool.tool === "cello_agent_info" && args["section"] === "settings";
-    if (rawAgent) {
-      resolvedAgent = rawAgent;
-    } else if (!isAgentList && ctx.defaultAgent) {
-      try {
-        resolvedAgent = await ctx.defaultAgent();
-      } catch (err: unknown) {
-        if (!(isOptionalAgentSettings && err instanceof DaemonRefused && err.code === "no_current_agent")) {
-          throw err;
+    const requirement = tool.agentRequirement ? tool.agentRequirement(args) : "required";
+    if (requirement !== "none") {
+      if (rawAgent) {
+        resolvedAgent = rawAgent;
+      } else if (ctx.defaultAgent) {
+        try {
+          resolvedAgent = await ctx.defaultAgent();
+        } catch (err: unknown) {
+          if (
+            !(
+              requirement === "optional" &&
+              err instanceof DaemonRefused &&
+              (err.code === "no_current_agent" || err.code === "no_agent")
+            )
+          ) {
+            throw err;
+          }
         }
       }
+      if (resolvedAgent) base["agent"] = resolvedAgent;
     }
-    if (resolvedAgent) base["agent"] = resolvedAgent;
   }
 
   const willAct = tool.shouldAct ? tool.shouldAct(args) : tool.acts;

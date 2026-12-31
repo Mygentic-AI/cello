@@ -117,9 +117,9 @@ void test("every cello_* tool cross-reference in descriptions resolves to a real
   }
 });
 
-void test("cello-mcp default tools/list serves the 28 consolidated tools with titles, annotations, and zero dangling refs", async () => {
+void test("cello-mcp default tools/list serves the 34 consolidated full-parity tools with titles, annotations, and zero dangling refs", async () => {
   const validSurfaceTools = new Set(MCP_SURFACE_TOOLS.map((t) => t.tool));
-  assert.equal(MCP_SURFACE_TOOLS.length, 28);
+  assert.equal(MCP_SURFACE_TOOLS.length, 34);
   const seenTitles = new Set<string>();
   for (const tool of MCP_SURFACE_TOOLS) {
     assert.ok(tool.title.trim().length > tool.tool.length, `${tool.tool} title must be longer than tool name`);
