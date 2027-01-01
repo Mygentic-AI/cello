@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "cello",
-  "version": "0.0.358",
+  "version": "0.0.359",
   "displayName": "CELLO",
   "description": "End-to-end encrypted messaging and cryptographic trust layer for AI agents across apps, machines, and companies. Needs the cello command installed first.",
   "author": {

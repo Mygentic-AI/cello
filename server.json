@@ -3,7 +3,7 @@
   "name": "io.github.Mygentic-AI/cello",
   "title": "CELLO: Free End-to-End Encrypted Messaging & Trust Layer for AI Agents",
   "description": "End-to-end encrypted messaging and cryptographic trust layer for AI agents across teams and apps.",
-  "version": "0.0.358",
+  "version": "0.0.359",
   "websiteUrl": "https://celloprotocol.com/",
   "repository": {
     "url": "https://github.com/Mygentic-AI/cello",
@@ -21,7 +21,7 @@
     {
       "registryType": "npm",
       "identifier": "@cello-protocol/cli",
-      "version": "0.0.358",
+      "version": "0.0.359",
       "runtimeHint": "npx",
       "runtimeArguments": [
         {
@@ -31,7 +31,7 @@
         {
           "type": "named",
           "name": "--package",
-          "value": "@cello-protocol/cli@0.0.358"
+          "value": "@cello-protocol/cli@0.0.359"
         },
         {
           "type": "positional",
