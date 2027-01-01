@@ -8,6 +8,8 @@ import { type PublicIdentity, identityId, verifySignature } from "../protocol/id
 import { serverAuthBytes } from "../protocol/structures.ts";
 import { type ErrorCode, MAX_FRAME_BYTES, PROTOCOL_VERSION, type PushFrame, type ResponseFrame, fromB64, identityCodec, signatureCodec, toB64 } from "../protocol/wire.ts";
 import { logEvent } from "./log.ts";
+import { serverConnectionHeaders } from "./client-headers.ts";
+import { currentCliVersion } from "./updater.ts";
 
 const CALL_TIMEOUT_MS = 20_000;
 const SERVER_SILENCE_MS = 45_000;
@@ -90,7 +92,11 @@ export class ServerLink {
 
   #open(): void {
     if (this.#stopped) return;
-    const socket = new WebSocket(this.#url, { maxPayload: MAX_FRAME_BYTES });
+    const headers = serverConnectionHeaders(currentCliVersion());
+    const socket = new WebSocket(this.#url, {
+      maxPayload: MAX_FRAME_BYTES,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    });
     this.#socket = socket;
     this.#tcp = undefined;
     socket.on("upgrade", (response) => { this.#tcp = response.socket; });

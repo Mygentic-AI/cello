@@ -4,10 +4,10 @@
 // npm prefix writability preflight, crash-loop blocklisting, and independent mcp-http updates.
 import { execFile as execFileCb } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { open, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { isHostedMode } from "../hosted.ts";
@@ -23,6 +23,7 @@ import {
   verifyReleaseManifest,
 } from "../updater/release-manifest.ts";
 import type { ReleaseSigningKey } from "../updater/release-keys.ts";
+import { manifestUserAgent } from "./client-headers.ts";
 import { logEvent } from "./log.ts";
 import { celloHome, updateBlocklistPath, updateLockPath, updatePendingPath, updateStatePath } from "./paths.ts";
 
@@ -59,7 +60,7 @@ export interface PendingBoot {
 }
 
 export interface UpdateCheckResult {
-  action: "skipped" | "up_to_date" | "updated" | "permission_denied" | "blocked" | "error";
+  action: "skipped" | "up_to_date" | "updated" | "permission_denied" | "prefix_mismatch" | "blocked" | "error";
   reason?: string;
   from?: string;
   to?: string;
@@ -83,6 +84,7 @@ export interface UpdaterDeps {
   fetchFn?: typeof fetch;
   runCommand?: (cmd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
   isPrefixWritable?: (prefix: string) => boolean;
+  runningPackageRoot?: string;
   installedMcpHttpVersion?: () => Promise<string | undefined>;
   onRestartNeeded?: () => void;
   now?: () => number;
@@ -282,9 +284,27 @@ async function defaultInstalledMcpHttpVersion(
   }
 }
 
-async function fetchBoundedBytes(fetchFn: typeof fetch, url: string, maxBytes: number): Promise<Buffer> {
+function safeRealpath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return resolve(target);
+  }
+}
+
+export function isPathInsidePrefix(packageRoot: string, prefix: string): boolean {
+  const rel = relative(safeRealpath(prefix), safeRealpath(packageRoot));
+  return rel !== "" && !rel.startsWith("..") && !rel.startsWith("/") && !/^[A-Za-z]:/.test(rel);
+}
+
+async function fetchBoundedBytes(
+  fetchFn: typeof fetch,
+  url: string,
+  maxBytes: number,
+  headers?: Record<string, string>,
+): Promise<Buffer> {
   assertSafeUrl(url);
-  const res = await fetchFn(url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
+  const res = await fetchFn(url, { redirect: "error", signal: AbortSignal.timeout(30_000), ...(headers ? { headers } : {}) });
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
   const lenHeader = res.headers.get("content-length");
   if (lenHeader !== null && Number(lenHeader) > maxBytes) {
@@ -297,8 +317,13 @@ async function fetchBoundedBytes(fetchFn: typeof fetch, url: string, maxBytes: n
   return Buffer.from(ab);
 }
 
-async function fetchText(fetchFn: typeof fetch, url: string, maxBytes: number): Promise<string> {
-  return (await fetchBoundedBytes(fetchFn, url, maxBytes)).toString("utf8");
+async function fetchText(
+  fetchFn: typeof fetch,
+  url: string,
+  maxBytes: number,
+  headers?: Record<string, string>,
+): Promise<string> {
+  return (await fetchBoundedBytes(fetchFn, url, maxBytes, headers)).toString("utf8");
 }
 
 async function fetchAndVerifyTarball(
@@ -361,11 +386,13 @@ export async function runUpdateCheck(
     const prevState = readUpdateState(home);
     const checkedAt = new Date(now()).toISOString();
     const prevIssuedAt = prevState.lastIssuedAtByChannel?.[channel];
+    const ua = manifestUserAgent(currentVersion, channel);
+    const manifestHeaders = ua ? { "User-Agent": ua } : undefined;
     let manifest: ReleaseManifest;
     try {
       const [rawJson, sigHex] = await Promise.all([
-        fetchText(fetchFn, `${manifestBaseUrl}/${channel}.json`, MAX_JSON_BYTES),
-        fetchText(fetchFn, `${manifestBaseUrl}/${channel}.json.sig`, MAX_SIG_BYTES),
+        fetchText(fetchFn, `${manifestBaseUrl}/${channel}.json`, MAX_JSON_BYTES, manifestHeaders),
+        fetchText(fetchFn, `${manifestBaseUrl}/${channel}.json.sig`, MAX_SIG_BYTES, manifestHeaders),
       ]);
       manifest = verifyReleaseManifest(rawJson, sigHex, {
         expectedChannel: channel,
@@ -453,6 +480,24 @@ export async function runUpdateCheck(
       logEvent("updater.permission_denied", { prefix, target: targetPkg });
       return {
         action: policy.status === "blocked" ? "blocked" : "permission_denied",
+        reason: warning,
+        from: currentVersion,
+        to: cliEntry.version,
+        policyStatus: policy.status,
+        recommendedVersion: policy.recommendedVersion,
+        minVersion: policy.minVersion,
+      };
+    }
+
+    // Guard against restart loops when `npm prefix -g` points to a different directory than the running daemon binary
+    // (e.g. daemon started from /usr/lib/node_modules while user's npm prefix -g is ~/.npm-global).
+    const packageRoot = deps.runningPackageRoot ?? defaultPackageRoot();
+    if (cliNeedsInstall && !isDevCheckout() && !isPathInsidePrefix(packageRoot, prefix)) {
+      const warning = `Running CELLO from ${packageRoot} outside npm global prefix (${prefix}); auto-update skipped to avoid restart loop. Reinstall from one prefix and re-run: cello daemon enable`;
+      writeJsonFile(updateStatePath(home), { ...baseState, permissionWarning: warning });
+      logEvent("updater.prefix_mismatch", { packageRoot, prefix, target: `${CLI_PACKAGE}@${cliEntry.version}` });
+      return {
+        action: policy.status === "blocked" ? "blocked" : "prefix_mismatch",
         reason: warning,
         from: currentVersion,
         to: cliEntry.version,

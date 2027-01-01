@@ -109,6 +109,7 @@ void describe("daemon auto-updater", () => {
           if (args[0] === "prefix") return { stdout: "/opt/homebrew\n", stderr: "" };
           return { stdout: "", stderr: "" };
         },
+        runningPackageRoot: "/opt/homebrew/lib/node_modules/@cello-protocol/cli",
       });
 
       assert.equal(res.action, "updated");
@@ -164,6 +165,7 @@ void describe("daemon auto-updater", () => {
           installed = true;
           return { stdout: "", stderr: "" };
         },
+        runningPackageRoot: "/opt/homebrew/lib/node_modules/@cello-protocol/cli",
       });
 
       assert.equal(res.action, "error");
@@ -299,6 +301,7 @@ void describe("daemon auto-updater", () => {
           "http://127.0.0.1:9998/cli-0.0.350.tgz": { body: cliBytes },
         }),
         runCommand: async (_cmd: string, args: string[]) => ({ stdout: args[0] === "prefix" ? "/opt/homebrew\n" : "", stderr: "" }),
+        runningPackageRoot: "/opt/homebrew/lib/node_modules/@cello-protocol/cli",
       };
 
       await runUpdateCheck(deps);
@@ -313,6 +316,56 @@ void describe("daemon auto-updater", () => {
 
       markBootHealthy(home);
       assert.equal(existsSync(updatePendingPath(home)), false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  void it("skips install with prefix_mismatch when running binary lives outside npm prefix -g and sends manifest User-Agent", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cello-upd-mismatch-"));
+    try {
+      const { seed, publicKey } = makeKeypair();
+      const cliHash = sha512Integrity(Buffer.from("cli-0.0.350"));
+      const rawManifest = JSON.stringify({
+        schema: 1,
+        channel: "latest",
+        issuedAt: "2026-12-21T16:00:00.000Z",
+        packages: { [CLI_PACKAGE]: { version: "0.0.350", integrity: cliHash } },
+      });
+      const sig = signReleaseManifest(rawManifest, seed);
+      const seenUserAgents: string[] = [];
+      let installed = false;
+      const baseFetch = fakeFetch({
+        "http://127.0.0.1:9999/latest.json": { body: rawManifest },
+        "http://127.0.0.1:9999/latest.json.sig": { body: sig },
+      });
+      const res = await runUpdateCheck({
+        home,
+        currentVersion: "0.0.349",
+        channel: "latest",
+        manifestBaseUrl: "http://127.0.0.1:9999",
+        registryBaseUrl: "http://127.0.0.1:9998",
+        keys: [{ id: "test", publicKey }],
+        isHosted: () => false,
+        isDisabled: () => false,
+        isDevCheckout: () => false,
+        isPrefixWritable: () => true,
+        runningPackageRoot: "/usr/lib/node_modules/@cello-protocol/cli",
+        fetchFn: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const ua = (init?.headers as Record<string, string> | undefined)?.["User-Agent"];
+          if (ua) seenUserAgents.push(ua);
+          return baseFetch(input, init);
+        }) as typeof fetch,
+        runCommand: async (_cmd, args) => {
+          if (args[0] === "prefix") return { stdout: "/home/user/.npm-global\n", stderr: "" };
+          installed = true;
+          return { stdout: "", stderr: "" };
+        },
+      });
+      assert.equal(res.action, "prefix_mismatch");
+      assert.equal(installed, false);
+      assert.ok(seenUserAgents.length >= 2);
+      assert.match(seenUserAgents[0]!, /^cello-cli\/0\.0\.349 \(.+; .+; latest\)$/);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
